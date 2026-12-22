@@ -1,0 +1,3 @@
+# The program is checked byte for byte against its signature: never change its line endings.
+agnozia-runner.mjs -text
+latest.json -text

@@ -1,0 +1,33 @@
+# Changes
+
+## 1.3.0 (22 December 2026)
+
+The open points of the security review are closed (see SECURITY-REVIEW.md):
+
+- Commands of an AI program, and anything not plainly inside the task's copy, are asked in the program's window on your computer. An answer from the server is never enough for them.
+- Each new test command of a plan is allowed once in the window, for that project; tests run with a short list of plain variables only, without keys, tokens or passwords.
+- `confirm here`: all other questions are asked in the window too. `confirm agnozia` goes back to the buttons in Agnozia for those.
+- Answers of Agnozia larger than 1 MB are not read.
+- No folders of your computer and not its name are sent; errors only by their last 300 characters. `AGNOZIA_NAME` sets a name.
+- The version kept for going back is checked by its signature again before it is restored (the version first downloaded by hand: by the checksum written when it was put aside).
+
+## 1.2.0 (22 December 2026)
+
+Security fixes after an independent review (see SECURITY-REVIEW.md):
+
+- A task is refused unless its number is plain letters, digits and dashes, and every branch it names starts with `agnozia/`. Nothing outside the program's own work folder can be removed.
+- Hidden files and folders (`.git`, `.github`, `.claude`, `.husky` …) are always asked about, also with other capitals, and links are followed before deciding whether a file is inside the separate copy.
+- Git runs without the project's hooks and file monitor; commits skip hooks.
+- At most 4 tasks at once (`AGNOZIA_AT_ONCE`, 1 to 20), whatever the server asks for.
+- Claude Code is started through the Agent Client Protocol only with an Anthropic API key; otherwise as the `claude` program itself.
+- Only absolute folders of PATH are searched for AI programs.
+- The settings file is readable only by you (on macOS and Linux).
+- Control characters are taken out of names and messages before they are printed.
+
+## 1.1.0 (20 December 2026)
+
+- Updates itself between tasks, only to versions signed with the maker's key, and goes back to the version before if a new one does not reach Agnozia within three minutes. `updates off` switches this off.
+
+## 1.0.0 (20 December 2026)
+
+- First version: connects a computer to Agnozia's Plans, gives tasks to the AI programs found on it, each code task in a separate Git worktree on a branch of its own.

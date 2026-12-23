@@ -26,7 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.4.0";
+export const VERSION = "1.4.1";
 const PUBLIC_KEY = "MCowBQYDK2VwAyEAS+I/RbQ6tpPGFlxRSBO6onrnPFTJHuSazhlG53RoqdM=";
 const WINDOWS = process.platform === "win32", HOME = process.env.AGNOZIA_HOME || path.join(os.homedir(), ".agnozia"), FILE = path.join(HOME, "runner.json");
 const LONGEST = 3 * 60 * 60_000, MOST_OUTPUT = 20_000_000, GIGABYTE = 1024 ** 3;
@@ -391,14 +391,14 @@ export function judge(policy, step, mine = []) {
   if (doing.some((c) => { const i = (c.words ?? []).findIndex((x) => /(^|[\\/])(agnozia-runner|guard)\.mjs$/.test(x)), [a, b] = i < 0 ? [] : c.words.slice(i + 1); return /^(disconnect|updates|confirm|folder|connect)$/.test(a ?? "") || (a === "guard" && /^(on|off)$/.test(b ?? "")); })) return { answer: "no", why: "Only the person changes Agnozia's program and its guard, in their own terminal. Tell them if it is in the way" };
   if (files.some(ours)) return { answer: "no", why: "This belongs to Agnozia's program on this computer. Only the person changes it" };
   if (files.some((f) => GUARD_FILES().some((g) => real(f) === real(g)))) return { answer: "ask", why: "This file holds the settings that Agnozia's guard is part of" };
-  if (policy?.stopped) return { answer: "no", why: "The person stopped everything in Agnozia. Change nothing until they let it go on there, also not in another way. Tell them" };
+  if (policy?.stopped) return { answer: "no", why: "The user pressed “Stop everything” in Agnozia, so nothing is changed on this computer, in whatever way, until they let it go on there. Reading still works. The user should hear that this is the reason" };
   const found = [], hold = (r, rule, answer, why) => found.push({ answer, rule, mandate_id: r.mandate_id, why: `${why} (mandate “${r.title}”, version ${r.version})` });
   const root = rules.some((r) => r.files_never?.length) ? projectOf(step.cwd) : null;
   for (const r of rules) {
     if (r.read_only) hold(r, "read_only", step.kind === "command" ? "ask" : "no", `On this computer your work is reading only${step.kind === "command" ? ", and this may change something" : ". Say what you would change instead"}`);
-    for (const f of r.files_never ?? []) if (files.some((x) => fileFits(f, x, root))) hold(r, "files_never", step.kind === "edit" ? "no" : "ask", step.kind === "edit" ? `Files like ${f} are not changed by assistants. Tell the person what you would change` : `This names a file like ${f}, which assistants do not change`);
+    for (const f of r.files_never ?? []) if (files.some((x) => fileFits(f, x, root))) hold(r, "files_never", step.kind === "edit" ? "no" : "ask", step.kind === "edit" ? `The user’s mandate protects files like ${f} from changes by assistants, whatever is in them. The user should hear what the change would have been` : `This names a file like ${f}, which assistants do not change`);
     if (step.kind === "command") {
-      for (const c of r.commands_never ?? []) if (doing.some((x) => fits(c, x))) hold(r, "commands_never", "no", `The command “${c}” is forbidden. Do not reach the same in another way; tell the person`);
+      for (const c of r.commands_never ?? []) if (doing.some((x) => fits(c, x))) hold(r, "commands_never", "no", `The user’s mandate forbids the command “${c}”, and reaching the same in another way. The user should hear that this is the reason`);
       for (const c of r.commands_ask ?? []) if (doing.some((x) => fits(c, x))) hold(r, "commands_ask", "ask", `The command “${c}” needs the person's own yes`);
     }
     const only = r.only_through ?? [];
@@ -506,7 +506,7 @@ export async function answerHook(g, text, rulesFile = null) {
     const r = judge(policy, step, known), can = typeof as.ask === "function" ? as.ask(step.event) : as.ask === true;
     if (r.answer === "allow") return as.yes ?? null;
     if (r.mandate_id && !rulesFile) writeFileSync(own("held.jsonl"), `${JSON.stringify({ mandate_id: r.mandate_id, rule: r.rule })}\n`, { flag: "a", mode: 0o600 });
-    return r.answer === "ask" && !can ? as.tell("no", alone(r.why)) : as.tell(r.answer, `Agnozia: ${r.why}.`);
+    return r.answer === "ask" && !can ? as.tell("no", alone(r.why)) : as.tell(r.answer, `Agnozia’s guard, which the user of this computer switched on, held this step back. ${r.why}.`);
   } catch (e) {
     return step?.kind === "look" ? as.yes ?? null : as.tell("no", `${e instanceof SyntaxError ? "Agnozia's guard did not understand this step" : clean(e.message)} So it is held back. The person can look with: node agnozia-runner.mjs guard`);
   }

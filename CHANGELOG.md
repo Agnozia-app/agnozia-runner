@@ -1,5 +1,9 @@
 # Changes
 
+## 1.4.1 (23 December 2026)
+
+- First try of the guard with a real Claude Code: it held back every forbidden step. Its messages now say who switched it on and why a step was held back, as facts. Before, Claude took “Stop everything” for a trick by somebody else.
+
 ## 1.4.0 (23 December 2026)
 
 Your mandates hold on this computer:

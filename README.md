@@ -15,10 +15,12 @@ node agnozia-runner.mjs folder PATH      let it work on the project in this fold
 node agnozia-runner.mjs start            work until you press Ctrl+C
 node agnozia-runner.mjs status           what is connected and which AIs were found
 node agnozia-runner.mjs updates off      do not update itself (on: again)
-node agnozia-runner.mjs disconnect       forget the connection on this computer
+node agnozia-runner.mjs guard on claude  your mandates also hold for an assistant you start yourself
+                                         (also codex, copilot, cursor, grok; off: take it away; guard: where it is on)
+node agnozia-runner.mjs disconnect       forget the connection on this computer, and take the guard away
 ```
 
-- It only connects **outwards**, to Agnozia: `pair`, `beat`, `take`, `ask` and `done`. Nothing can connect to your computer through it.
+- It only connects **outwards**, to Agnozia: `pair`, `beat`, `take`, `ask`, `done` and `policy` (the rules of your mandates, for the guard). Nothing can connect to your computer through it.
 - Every code task runs in a **separate Git worktree** on a branch of its own that starts with `agnozia/`. Changes are committed there. The program never pushes and never touches your main branch.
 - It starts each AI program **unmodified**, never in a mode that skips its safety questions. An AI program that speaks the Agent Client Protocol may read files, and change files inside
   its separate copy, without asking; a task that checks work changes nothing. Everything else is asked: hidden files and folders (`.git`, `.github`, `.claude`, `.husky` …), anything outside the copy, and every command.
@@ -27,6 +29,8 @@ node agnozia-runner.mjs disconnect       forget the connection on this computer
 - Claude Code is started as the `claude` program itself. It is started through the Agent Client Protocol only when you set an Anthropic API key (`ANTHROPIC_API_KEY`).
 - The test commands of a plan run only after you allowed each new command once in the program's window, for that project, and only with a short list of plain variables (PATH, HOME, TEMP and the like): no keys, tokens or passwords.
 - What it sends to Agnozia names no folder of your computer and not its name (it is "Windows computer", "Mac computer" or "Linux computer" unless you set `AGNOZIA_NAME`), and only the last 300 characters of an error.
+- **The guard** is off until you switch it on for an assistant. It then writes one entry into that assistant's own settings file and leaves the rest as it is. The assistant asks it before each step; it
+  answers from your published mandates. Agnozia hears which rule held something back and in which assistant, never the command, the file or a text. The steps: https://www.agnozia.app/guard
 - At most 4 tasks run at once, whatever the server asks for. `AGNOZIA_AT_ONCE` changes this, from 1 to 20.
 
 ## What it never does
@@ -64,6 +68,7 @@ The tests use stand-in AIs ([`test/fake-ai.mjs`](test/fake-ai.mjs)) and a key ma
   your answers for changes inside a task's copy. Commands and anything outside the copy always need your yes on the computer itself. Plans written by other people never reach this program.
 - **What an AI program may do by its own settings.** The worktree is where an AI starts, not a wall. What a program may read elsewhere on your computer is decided by its
   own settings and your rights there.
+- **What hides inside a program.** The guard compares names and patterns. It cannot see what a script does inside, and whoever may change your settings files can take it away.
 
 ## Reporting a security problem
 

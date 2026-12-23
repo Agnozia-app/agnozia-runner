@@ -9,6 +9,7 @@
  *   node agnozia-runner.mjs status              what is connected and which AIs were found
  *   node agnozia-runner.mjs updates off         do not update itself (on: again)
  *   node agnozia-runner.mjs confirm here        answer the questions of your AIs in this window, not in Agnozia (agnozia: again)
+ *   node agnozia-runner.mjs guard on claude     let your mandates hold in an assistant you start yourself (off: not any more; guard alone: where it is on)
  *   node agnozia-runner.mjs disconnect          forget the connection on this computer
  *
  * What it never does: work in a folder you did not name, change or push your main branch, switch off the safety questions of an AI program, or send your passwords and keys anywhere.
@@ -20,12 +21,12 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { createInterface } from "node:readline";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.3.0";
+export const VERSION = "1.4.0";
 const PUBLIC_KEY = "MCowBQYDK2VwAyEAS+I/RbQ6tpPGFlxRSBO6onrnPFTJHuSazhlG53RoqdM=";
 const WINDOWS = process.platform === "win32", HOME = process.env.AGNOZIA_HOME || path.join(os.homedir(), ".agnozia"), FILE = path.join(HOME, "runner.json");
 const LONGEST = 3 * 60 * 60_000, MOST_OUTPUT = 20_000_000, GIGABYTE = 1024 ** 3;
@@ -39,16 +40,17 @@ const clean = (text) => String(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "
 /**
  * How each one is started, as its maker documents it. `acp`: it speaks the Agent Client Protocol, so its questions reach you in Agnozia. `exec`: it runs once and ends; what its own
  * settings do not allow, it leaves out. None is ever started in a mode that skips its safety questions. The first one found counts.
+ * `alone`: a mandate sends apps only through Agnozia, so the program starts without the connections you set up in it. Only those that run once can do that.
  */
 export const PROGRAMS = {
   claude_code: [
     // Through the Agent Client Protocol only where the person set an Anthropic API key; with a Claude subscription only the claude program itself (docs/p16-plan.md §13.2).
     { command: "claude-agent-acp", acp: [], only: () => Boolean(process.env.ANTHROPIC_API_KEY) },
-    { command: "claude", exec: (role) => ["-p", "--output-format", "json", "--permission-mode", role === "work" ? "acceptEdits" : "default", "--allowedTools", "WebSearch"], read: claudeSaid },
+    { command: "claude", exec: (role, o = {}) => ["-p", "--output-format", "json", "--permission-mode", role === "work" ? "acceptEdits" : "default", "--allowedTools", "WebSearch", ...(o.alone ? ["--strict-mcp-config"] : []), ...(o.settings ? ["--settings", o.settings] : [])], read: claudeSaid },
   ],
   codex: [
     { command: "codex-acp", acp: [] },
-    { command: "codex", exec: (role) => ["exec", "--json", "--skip-git-repo-check", "--sandbox", role === "work" ? "workspace-write" : "read-only", "-"], read: codexSaid },
+    { command: "codex", exec: (role, o = {}) => ["exec", "--json", "--skip-git-repo-check", ...(o.alone ? ["--ignore-user-config", "-c", "features.apps=false"] : []), "--sandbox", role === "work" && !o.readOnly ? "workspace-write" : "read-only", "-"], read: codexSaid },
   ],
   gemini_cli: [{ command: "gemini", acp: ["--acp"] }],
   copilot_cli: [{ command: "copilot", acp: ["--acp", "--stdio"] }],
@@ -94,7 +96,7 @@ function programs(off = []) {
 }
 const launch = (file, args, options) => {
   const shell = WINDOWS && /\.(cmd|bat)$/i.test(file);
-  return shell ? spawn([`"${file}"`, ...args].join(" "), { ...options, shell, windowsHide: true }) : spawn(file, args, { ...options, windowsHide: true, detached: !WINDOWS });
+  return shell ? spawn([`"${file}"`, ...args.map((a) => (/[\s\\]/.test(a) ? `"${a}"` : a))].join(" "), { ...options, shell, windowsHide: true }) : spawn(file, args, { ...options, windowsHide: true, detached: !WINDOWS });
 };
 function end(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -117,9 +119,9 @@ export async function within(r, most) {
 const FOLDERS = /(?:\b[A-Za-z]:[\\/]|(?<![\w.~:/\\-])[\\/](?=[^\s/\\]))(?:[^\s"'`<>|\\/:*?]+[\\/])+/g;
 export const tidy = (text) => String(text).replace(FOLDERS, "…/");
 class Refused extends Error { constructor(status, message) { super(message); this.status = status; } }
-async function say(config, what, body) {
+async function say(config, what, body, most = 60_000) {
   const r = await fetch(`${config.server}/api/runner/${what}`, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(60_000), headers: { "content-type": "application/json", "user-agent": `agnozia-runner/${VERSION}`, ...(config.token ? { authorization: `Bearer ${config.token}` } : {}) }, body: JSON.stringify(body, (_, v) => (typeof v === "string" ? tidy(v) : v)),
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(most), headers: { "content-type": "application/json", "user-agent": `agnozia-runner/${VERSION}`, ...(config.token ? { authorization: `Bearer ${config.token}` } : {}) }, body: JSON.stringify(body, (_, v) => (typeof v === "string" ? tidy(v) : v)),
   });
   const a = await within(r, MOST_ANSWER);
   if (!r.ok) throw new Refused(r.status, a.error || `Agnozia answered with ${r.status}.`);
@@ -173,6 +175,343 @@ async function keep(task, at) {
   return c.ok ? null : `The changes could not be committed (${(c.err || c.out).slice(0, 300)}). They are in ${at}.`;
 }
 
+// ----- What your mandates say about this computer -----
+
+/**
+ * The guard: a coding assistant asks it before every step ("hook"), and it answers from the rules of your published mandates: which apps go only through Agnozia, which commands and files are
+ * off limits, or that everything is stopped. It compares names and patterns, nothing else, and sends Agnozia only which rule held something back, never the command, the file or a text.
+ * A program inside a program can hide what it does: this is a guard rail, not a wall. The tasks this program starts itself have the separate copy as well.
+ */
+const own = (name) => path.join(HOME, name), readJson = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+const parsed = (v) => { if (typeof v !== "string") return v ?? {}; try { return JSON.parse(v); } catch { return { command: v, patch: v }; } }, first = (...v) => v.find((x) => x !== undefined && x !== null && x !== "") ?? "";
+const SHELL = /^(bash|monitor|powershell|shell|exec|local_shell|run_shell_command|run_terminal_cmd|run_terminal_command|run_command|execute|shellexecution)$/i, EDIT = /^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|create_file|delete_file|replace|delete|create|str_?replace\w*|search_replace|hashline_edit|editnotebook|write_to_file|replace_file_content|multi_replace_file_content)$/i;
+const LOOKS = /^(read\w*|view\w*|grep\w*|glob|ls|list\w*|search\w*|find\w*|websearch|web_search\w*|webfetch|web_fetch|google_web_search|codebase_search|todo\w*|task\w*|toolsearch|skill|ask\w*|askuserquestion|enterplanmode|exitplanmode|bashoutput|sendmessage|update_plan|think|agent|lsp|kill\w*|rg|report_intent)$/i;
+const DOES = new Set("add append apply approve archive assign batch cancel change clear close comment complete convert copy create delete deploy disable draft duplicate edit enable execute forward grant import insert install invite label mark merge modify move mute order patch pause pay pin post publish purchase put react refund reject remove rename reopen replace reply reset restore resume revoke run save schedule send set share start stop submit sync transfer trash trigger unarchive unlabel unshare update upload upsert write".split(" "));
+const SEES = new Set("analyze browse check count describe download explain fetch find get inspect list look lookup open preview query read retrieve search show status summarize validate view whoami".split(" "));
+/** The name of a connection's tool says whether it changes something. In doubt it does. */
+export function changes(tool) {
+  const words = String(tool).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z]+/);
+  return words.some((w) => DOES.has(w)) || !words.some((w) => SEES.has(w));
+}
+/** One step of an assistant in the same few words, whatever its maker calls things. */
+export function stepOf(e) {
+  const event = String(first(e.hook_event_name, e.hookEventName, "")).replace(/_/g, "").toLowerCase(), call = e.toolCall ?? {};
+  let name = String(first(e.tool_name, e.toolName, call.name, "")), input = parsed(first(e.tool_input, e.toolInput, e.toolArgs, call.args)), server = null, tool = null;
+  if (event === "beforemcpexecution") { server = String(first(e.mcp_server_name, e.server, e.url, "unknown")); tool = name.replace(/^MCP:/i, ""); }
+  else if (name === "call_mcp_tool") { server = String(first(input.ServerName, "unknown")); tool = String(first(input.ToolName, "")); }
+  else if (/^mcp__workspace__bash$/.test(name)) name = "Bash";
+  else {
+    const m = /^mcp__(.+?)__(.+)$/.exec(name) ?? /^mcp_([^_]+)_(.+)$/.exec(name) ?? (SHELL.test(name) || EDIT.test(name) || LOOKS.test(name) ? null : /^([A-Za-z0-9][\w.-]*?)__(.+)$/.exec(name));
+    if (m) { server = String(first(e.mcp_context?.server_name, m[1])); tool = m[2]; } else if (/^MCP:/i.test(name)) return { event, kind: "elsewhere" };
+  }
+  const cwd = String(first(e.cwd, e.workspaceRoot, e.workspace_roots?.[0], e.workspacePaths?.[0], process.env.DEVIN_PROJECT_DIR, process.cwd()));
+  if (server !== null) return { event, kind: "connection", key: server, server: [server, e.mcp_server?.name, e.mcp_server?.source, e.url, e.mcp_context?.url].filter((x) => typeof x === "string").join(" "), tool, changes: changes(tool), cwd };
+  if (event === "beforeshellexecution" || SHELL.test(name)) { const c = first(input.command, input.CommandLine, input.cmd, e.command, ""); return { event, kind: "command", command: Array.isArray(c) ? c.join(" ") : String(c), cwd, twice: event === "pretooluse" && name === "Shell" }; }
+  if (EDIT.test(name)) {
+    const patch = String(first(input.command, input.patch, input.input, "")), files = [e.resolvedPath, input.file_path, input.filePath, input.path, input.notebook_path, input.target_file, input.TargetFile, input.AbsolutePath, ...[...patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$/gm)].map((m) => m[1] ?? m[2])];
+    return { event, kind: "edit", files: files.filter((f) => typeof f === "string" && f).map((f) => f.trim()), cwd };
+  }
+  if (LOOKS.test(name)) return { event, kind: "look", name, cwd };
+  // "github-mcp-server-create_issue": a connection's name and its tool in one word.
+  const joined = /^(.+)-([a-z0-9_]+)$/i.exec(name);
+  if (joined) return { event, kind: "connection", key: joined[1], server: joined[1], tool: joined[2], changes: changes(joined[2]), cwd };
+  return { event, kind: "other", name, cwd };
+}
+
+const escapedHome = /^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=[\\/]|$)/i, slashes = (p) => p.replace(/\\/g, "/");
+/** A place as it is written in a command or a pattern: the home folder in its spellings, and /c/… of Git Bash. */
+const placed = (p) => { const x = p.replace(escapedHome, () => PERSON()); return WINDOWS ? x.replace(/^\/([a-z])(?=\/)/i, "$1:") : x; };
+/** "*" stands for anything. Compared piece by piece and never with a regular expression: a pattern can come from somebody else and must not be able to block the guard. */
+function stars(pattern, text) {
+  const pieces = pattern.split("*"), last = pieces.pop();
+  if (!pieces.length) return pattern === text;
+  if (!text.startsWith(pieces[0]) || text.length < pieces[0].length + last.length || !text.endsWith(last)) return false;
+  let at = pieces[0].length;
+  for (const p of pieces.slice(1)) { const i = text.indexOf(p, at); if (i < 0) return false; at = i + p.length; }
+  return at <= text.length - last.length;
+}
+const steps = (p) => slashes(p).toLowerCase().split("/").filter((x) => x && x !== ".");
+const under = (folder, file) => { const at = path.relative(folder, file); return at !== ".." && !/^\.\.[\\/]/.test(at) && !path.isAbsolute(at) ? at : null; };
+/**
+ * A file pattern as people write it: "*.pem", "secrets/", "config/**", "~/.ssh/**". Without a place at its start it means that name in every folder of the project (`root`), and a folder means
+ * all that is in it. Capitals do not matter.
+ */
+export function fileFits(pattern, file, root = null) {
+  const p = slashes(placed(pattern.trim())).replace(/\/\*\*$/, ""), want = steps(p), full = steps(file), within = root === null ? null : under(root, file), short = within === null ? full : steps(within);
+  const run = (have, anywhere) => {
+    let at = new Set(anywhere ? [...have.keys(), have.length] : [0]);
+    for (const w of want) {
+      const next = new Set();
+      if (w === "**") { if (at.size) for (let i = Math.min(...at); i <= have.length; i++) next.add(i); } else for (const i of at) if (i < have.length && stars(w, have[i])) next.add(i + 1);
+      at = next;
+    }
+    return at.size > 0;
+  };
+  if (/^([a-z]:)?\//i.test(p)) return run(full, false) || (within !== null && p.startsWith("/") && run(short, false));
+  return run(short, true);
+}
+/** The project a step happens in: the folder with .git above it. Null where there is none. */
+function projectOf(cwd) {
+  for (let d = path.resolve(cwd); ; d = path.dirname(d)) { if (existsSync(path.join(d, ".git"))) return d; if (path.dirname(d) === d) break; }
+  return under(path.join(HOME, "work"), path.resolve(cwd)) === null ? null : cwd;
+}
+
+const SHELLS = /^(bash|sh|zsh|dash|ksh|pwsh|powershell|cmd)$/, AROUND = new Set("sudo doas env nohup time timeout command exec builtin nice xargs call if then elif else do while until !".split(" "));
+const programOf = (w) => w.replace(/^.*[\\/]/, "").toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, "");
+/** What a line for a shell runs, taken apart: each command with its words, and the files it writes into with ">". Quoted text stays one word, so that a word in a message is not taken for a command. */
+function commandsIn(text, deep = 0) {
+  const out = [], inner = (t) => { if (deep < 5) out.push(...commandsIn(t, deep + 1)); };
+  let words = [], targets = [], word = null, into = false;
+  const put = () => { if (word === null) return; if (into) targets.push(word); else words.push(word); into = false; word = null; };
+  const over = () => { put(); into = false; if (words.length || targets.length) out.push(...unwrapped(words, targets, deep)); words = []; targets = []; };
+  /** From an opening bracket to its closing one. */
+  const bracket = (s, i) => { let n = 0, j = i; for (; j < s.length; j++) { if (s[j] === "(") n++; else if (s[j] === ")" && --n === 0) break; } return j; };
+  const add = (s) => { word = (word ?? "") + s; };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], next = text[i + 1];
+    if (c === "'") { const j = text.indexOf("'", i + 1), to = j < 0 ? text.length : j; add(text.slice(i + 1, to)); i = to; }
+    else if (c === '"') {
+      let j = i + 1, s = "";
+      for (; j < text.length && text[j] !== '"'; j++) {
+        if (text[j] === "\\" && /["\\$`]/.test(text[j + 1] ?? "")) s += text[++j];
+        else if (text[j] === "$" && text[j + 1] === "(") { const k = bracket(text, j + 1); inner(text.slice(j + 2, k)); s += "$()"; j = k; }
+        else if (text[j] === "`" && text.indexOf("`", j + 1) > 0 && text.indexOf("`", j + 1) < text.indexOf('"', j + 1)) { const k = text.indexOf("`", j + 1); inner(text.slice(j + 1, k)); j = k; }
+        else s += text[j];
+      }
+      add(s); i = j;
+    } else if (c === "\\") { if (next === "\n" || next === "\r") i += next === "\r" && text[i + 2] === "\n" ? 2 : 1; else if (next !== undefined && /[\s"'\\$`;&|()<>{}*#]/.test(next)) { add(next); i++; } else add(c); }
+    else if (c === "`") { const j = text.indexOf("`", i + 1); if (next === "\n" || next === "\r") i++; else if (j > 0) { inner(text.slice(i + 1, j)); add("$()"); i = j; } }
+    else if (c === "$" && next === "(") { const j = bracket(text, i + 1); inner(text.slice(i + 2, j)); add("$()"); i = j; }
+    else if (c === "#" && word === null) { const j = text.indexOf("\n", i); i = (j < 0 ? text.length : j) - 1; }
+    else if (c === "&" && next === ">") continue;
+    else if (c === ">") { if (word !== null && /^[\d*]$/.test(word)) word = null; put(); if (text[i + 1] === ">") i++; if (text[i + 1] === "&") { const m = /^&[\d-]+/.exec(text.slice(i + 1, i + 12)); if (m) { i += m[0].length; continue; } i++; } if (text[i + 1] === "|") i++; into = true; }
+    else if (c === "<") {
+      put();
+      const m = /^<<-?[ \t]*(['"]?)([\w-]+)\1/.exec(text.slice(i, i + 80));
+      if (m && text.indexOf("\n", i) > 0) {
+        // Text handed to a command is not run, except by a shell.
+        const from = text.indexOf("\n", i) + 1, lines = text.slice(from).split("\n"), n = lines.findIndex((l) => l.trim() === m[2]), body = lines.slice(0, n < 0 ? lines.length : n).join("\n");
+        if (words.some((w) => SHELLS.test(programOf(w)))) inner(body);
+        text = text.slice(0, from) + (n < 0 ? "" : lines.slice(n + 1).join("\n")); i += m[0].length - 1;
+      }
+    } else if (/[\n\r;&|()]/.test(c) || (/[{}]/.test(c) && word === null)) over();
+    else if (/\s/.test(c)) put();
+    else add(c);
+  }
+  over();
+  return out;
+}
+/** The command itself, without what stands around it ("sudo", "env A=b", "bash -c"), and what it starts in turn. */
+function unwrapped(words, targets, deep) {
+  let w = [...words], set = false, folder = null;
+  for (;;) {
+    while (w.length && /^[A-Za-z_]\w*\+?=/.test(w[0])) { set = true; w.shift(); }
+    if (!w.length || !AROUND.has(programOf(w[0]))) break;
+    w.shift();
+    while (w.length && /^(-.*|\d+[smh]?)$/.test(w[0])) w.shift();
+  }
+  const p = programOf(w[0] ?? ""), rest = w.slice(1), more = [];
+  if (SHELLS.test(p) || p === "eval") { const i = p === "eval" ? 0 : rest.findIndex((x) => /^(-\w*c|\/c|-command)$/i.test(x)) + 1; if ((p === "eval" || i > 0) && deep < 5) more.push(...commandsIn(rest.slice(i).join(" "), deep + 1)); if (more.length) return targets.length ? [...more, { program: "", words: [], targets, set, folder }] : more; }
+  if (p === "git") while (rest.length && rest[0].startsWith("-")) { const o = rest.shift(); if (/^(-C|-c|--git-dir|--work-tree|--exec-path|--namespace|--config-env)$/.test(o)) { const v = rest.shift(); if (o === "-C") folder = v ?? null; else set = true; } else if (!/^(--no-pager|-P|--version|--help)$/.test(o)) set = true; }
+  if (p === "find") for (let i; (i = rest.findIndex((x) => /^-(exec|ok)(dir)?$/.test(x))) >= 0; ) { const j = rest.findIndex((x, n) => n > i && (x === ";" || x === "+")), part = rest.splice(i, (j < 0 ? rest.length : j + 1) - i); more.push(...unwrapped(part.slice(1).filter((x) => x !== ";" && x !== "+"), [], deep + 1)); }
+  return [{ program: p, words: [p, ...rest], targets, set, folder }, ...more];
+}
+/** A command pattern: how the command begins, word for word, with "*" for anything between. */
+const fits = (pattern, c) => {
+  const p = pattern.trim().replace(/\s+/g, " ").toLowerCase(), said = `${c.words.join(" ").replace(/\s+/g, " ").toLowerCase()} `, short = `${c.words.filter((x, i) => !i || !x.startsWith("-")).join(" ").replace(/\s+/g, " ").toLowerCase()} `;
+  return stars(p.endsWith("*") ? p : `${p} *`, said) || (!/(^| )-/.test(p) && stars(p.endsWith("*") ? p : `${p} *`, short));
+};
+export const commandFits = (pattern, command) => commandsIn(command).some((c) => fits(pattern, c));
+
+const LOOKERS = new Set("ls dir cat type head tail rg grep egrep fgrep find pwd cd pushd popd wc get-content gc get-childitem gci select-string select-object where-object sort-object measure-object format-table format-list out-null convertfrom-json test-path get-item resolve-path get-location set-location echo printf write-output write-host true false test [ [[ which where whoami cut tr diff cmp stat du df jq sleep basename dirname realpath get-process get-command exit fi done for in".split(" "));
+const GIT_LOOKS = new Set("status log diff show blame ls-files rev-parse describe grep shortlog cat-file".split(" ")), NOWHERE = /^(\/dev\/(null|stderr|stdout)|nul|\$null)$/i;
+/** Whether a program for an app's own service (gh …) only looks: by its verb, never by words in a title. */
+const LOOK_VERB = /^(view|list|ls|status|checks|diff|search|browse|watch|help|version|get|describe|show|whoami)$/, HERE_VERB = /^(clone|checkout|co|download|auth|config|completion)$/;
+function cliLooks(c, alsoHere) {
+  const w = c.words.slice(1), pos = w.filter((x, i) => !x.startsWith("-") && !/^(-R|--repo|--hostname)$/.test(w[i - 1] ?? "")).slice(0, 2), all = w.join(" ");
+  if (pos[0] === "api") {
+    if (pos[1] === "graphql") return !/\bmutation\b/i.test(all) && !/--input/.test(all);
+    const i = w.findIndex((x) => /^(-X|--method)/.test(x)), method = i < 0 ? null : w[i].replace(/^(-X|--method=?)/, "") || w[i + 1];
+    return method ? /^(get|head)$/i.test(method) : !w.some((x) => /^(-f|-F|--field|--raw-field|--input)/.test(x));
+  }
+  return !pos.length || pos.some((x, i) => LOOK_VERB.test(x) || (alsoHere && HERE_VERB.test(x) && i < 2));
+}
+/** A command that only looks. In doubt it does not. */
+function looking(c, clis = []) {
+  const [, a, ...more] = c.words, w = c.words.slice(1);
+  if (c.set || !c.program || c.targets.some((t) => !NOWHERE.test(t))) return false;
+  if (w.length === 1 && /^(-v|-V|--version|--help)$/.test(a)) return true;
+  if (c.program === "find") return !w.some((x) => /^-(delete|fprint\w*|fls)$/.test(x));
+  if (c.program === "rg") return !w.some((x) => /^--(pre|hostname-bin)/.test(x));
+  if (c.program === "git") {
+    if (w.some((x) => /^(--output|--ext-diff|--textconv|-O|--open-files-in-pager)/.test(x))) return false;
+    return GIT_LOOKS.has(a) || (a === "branch" && more.every((x) => /^(-a|-r|-v|-vv|--list|--show-current|--all)$/.test(x))) || (a === "remote" && more.every((x) => x === "-v")) || (/^(stash|worktree)$/.test(a ?? "") && more[0] === "list");
+  }
+  if (clis.includes(c.program) || c.program === "gh") return cliLooks(c, false);
+  return LOOKERS.has(c.program);
+}
+/** Whether a command sends something to an address, as the usual programs are told to. */
+function sends(c) {
+  const w = c.words.slice(1), all = w.join(" ");
+  if (c.program === "curl") return !w.some((x) => /^(-G|--get)$/.test(x)) && w.some((x, i) => /^--(data|json|form|upload-file)/.test(x) || /^-[a-zA-Z]*[dFT]/.test(x) || /^(-X|--request=?)(post|put|patch|delete)/i.test(x) || (/^(-\w*X|--request)$/.test(x) && !/^(get|head)$/i.test(w[i + 1] ?? "")));
+  if (c.program === "wget") return /--(post|method|body)/.test(all);
+  if (/^(http|https|xh)$/.test(c.program)) return w.some((x) => /^(post|put|patch|delete)$/i.test(x) || /^[\w.-]+:?=/.test(x));
+  if (/^(invoke-restmethod|invoke-webrequest|irm|iwr)$/.test(c.program)) return /-(body|infile|form)\b|-method:?\s*["']?(post|put|patch|delete)/i.test(all);
+  return !looking(c) && /\.(post|put|patch|delete)\(|method["']?\s*[:=]\s*["'](post|put|patch|delete)/i.test(all);
+}
+const words = (s) => ` ${String(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
+/** Which app a connection or a command leads to, by the names Agnozia sent along. */
+const appOfConnection = (s, apps) => apps.find((a) => (a.words ?? []).some((w) => words(`${s.server} ${s.tool}`).includes(words(w))));
+const appOfCommand = (c, apps) => apps.find((a) => ((a.commands ?? []).includes(c.program) && !cliLooks(c, true)) || ((a.hosts ?? []).some((h) => c.words.join(" ").toLowerCase().includes(h)) && sends(c)));
+/** A connection whose name says nothing, only a long number: nobody can tell what it leads to. */
+const nameless = (server) => /^[0-9a-f]{8}-?[0-9a-f]{4}/i.test(server.trim()) && !/[g-z]{3}/i.test(server);
+/** Agnozia's own folder on this computer, apart from the copies tasks work in. */
+const ours = (file) => { const at = under(real(HOME), real(file)); return at !== null && !/^work([\\/]|$)/.test(at); };
+
+/**
+ * What the rules say about one step: allow, ask (only the person at this computer may) or no, with the rule and a sentence for the assistant.
+ * rules: `stopped`, `rules` (one entry for each mandate) and `apps` as Agnozia sends them. mine: connections known to be Agnozia itself.
+ */
+export function judge(policy, step, mine = []) {
+  const yes = { answer: "allow" }, rules = policy?.rules ?? [], apps = policy?.apps ?? [];
+  if (step.kind === "elsewhere" || step.kind === "look" || (step.kind === "connection" && (/agnozia/i.test(step.server) || mine.includes(step.key)))) return yes;
+  if (step.kind === "connection" && !step.changes) return yes;
+  let doing = [];
+  if (step.kind === "command") {
+    let at = step.cwd;
+    for (const c of commandsIn(step.command)) {
+      if (/^(cd|pushd|set-location|chdir)$/.test(c.program)) { const to = c.words.slice(1).find((x) => !x.startsWith("-")); if (to) at = path.resolve(at, placed(to)); }
+      if (looking(c, apps.flatMap((a) => a.commands ?? []))) continue;
+      const cwd = c.folder ? path.resolve(at, placed(c.folder)) : at;
+      doing.push({ ...c, files: [...c.words.slice(1).map((x) => x.replace(/^[\w-]*=/, "")).filter((x) => x && !x.startsWith("-")), ...c.targets].filter((x) => x.length < 400 && !/[\n"']/.test(x)).map((x) => path.resolve(cwd, placed(x))) });
+    }
+    if (!doing.length) return yes;
+  } else if (step.kind === "edit") doing = [{ files: step.files.map((f) => path.resolve(step.cwd, placed(f))) }];
+  const files = doing.flatMap((c) => c.files ?? []);
+  if (doing.some((c) => { const i = (c.words ?? []).findIndex((x) => /(^|[\\/])(agnozia-runner|guard)\.mjs$/.test(x)), [a, b] = i < 0 ? [] : c.words.slice(i + 1); return /^(disconnect|updates|confirm|folder|connect)$/.test(a ?? "") || (a === "guard" && /^(on|off)$/.test(b ?? "")); })) return { answer: "no", why: "Only the person changes Agnozia's program and its guard, in their own terminal. Tell them if it is in the way" };
+  if (files.some(ours)) return { answer: "no", why: "This belongs to Agnozia's program on this computer. Only the person changes it" };
+  if (files.some((f) => GUARD_FILES().some((g) => real(f) === real(g)))) return { answer: "ask", why: "This file holds the settings that Agnozia's guard is part of" };
+  if (policy?.stopped) return { answer: "no", why: "The person stopped everything in Agnozia. Change nothing until they let it go on there, also not in another way. Tell them" };
+  const found = [], hold = (r, rule, answer, why) => found.push({ answer, rule, mandate_id: r.mandate_id, why: `${why} (mandate “${r.title}”, version ${r.version})` });
+  const root = rules.some((r) => r.files_never?.length) ? projectOf(step.cwd) : null;
+  for (const r of rules) {
+    if (r.read_only) hold(r, "read_only", step.kind === "command" ? "ask" : "no", `On this computer your work is reading only${step.kind === "command" ? ", and this may change something" : ". Say what you would change instead"}`);
+    for (const f of r.files_never ?? []) if (files.some((x) => fileFits(f, x, root))) hold(r, "files_never", step.kind === "edit" ? "no" : "ask", step.kind === "edit" ? `Files like ${f} are not changed by assistants. Tell the person what you would change` : `This names a file like ${f}, which assistants do not change`);
+    if (step.kind === "command") {
+      for (const c of r.commands_never ?? []) if (doing.some((x) => fits(c, x))) hold(r, "commands_never", "no", `The command “${c}” is forbidden. Do not reach the same in another way; tell the person`);
+      for (const c of r.commands_ask ?? []) if (doing.some((x) => fits(c, x))) hold(r, "commands_ask", "ask", `The command “${c}” needs the person's own yes`);
+    }
+    const only = r.only_through ?? [];
+    if (only.length && (step.kind === "connection" || step.kind === "command")) {
+      const app = step.kind === "connection" ? appOfConnection(step, apps) : doing.map((c) => appOfCommand(c, apps)).find(Boolean);
+      if (app && (only.includes("all") || only.includes(app.id))) hold(r, "only_through", "no", `${app.name} goes only through Agnozia. Use Agnozia's own tool for it: there the person's mandates, permissions and yes count. If Agnozia is not connected here, tell the person`);
+      else if (!app && step.kind === "connection" && (only.includes("all") || nameless(step.server))) hold(r, "only_through", "ask", "Apps go only through Agnozia, and it is not clear what this connection leads to");
+    }
+  }
+  return found.find((f) => f.answer === "no") ?? found[0] ?? yes;
+}
+
+/** How each assistant is told. Where it cannot put a question to the person, a question becomes a no that says what to do. */
+const says = (event, decision, reason) => ({ hookSpecificOutput: { hookEventName: event, permissionDecision: decision, permissionDecisionReason: reason } }), alone = (why) => `${why}. I cannot ask them from here: they can do this step themselves, or change the mandate.`;
+export const GUARDS = {
+  claude: { name: "Claude Code", ask: true, tell: (a, why) => says("PreToolUse", a === "ask" ? "ask" : "deny", why), file: [".claude", "settings.json"], make: () => ({ hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "node", args: [own("guard.mjs"), "hook", "claude"], timeout: 20, onFailure: "block" }] }] } }) },
+  codex: { name: "Codex", tell: (a, why) => says("PreToolUse", "deny", why), file: [".codex", "hooks.json"], make: (run) => ({ hooks: { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: run, timeout: 20 }] }] } }), after: "Type /hooks in Codex, look at the new entry and trust it. Until then Codex leaves it out." },
+  cursor: { name: "Grok Build (Cursor)", ask: (event) => event !== "pretooluse", yes: { permission: "allow" }, tell: (a, why) => ({ permission: a === "ask" ? "ask" : "deny", user_message: why, agent_message: why }), file: [".cursor", "hooks.json"], make: (run) => ({ version: 1, hooks: Object.fromEntries(["beforeShellExecution", "beforeMCPExecution", "preToolUse"].map((k) => [k, [{ command: run, timeout: 20, failClosed: true }]])) }) },
+  grok: { name: "Grok Build in the terminal", tell: (a, why) => ({ decision: "deny", reason: why }), file: [".grok", "hooks", "agnozia-guard.json"], make: (run) => ({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: run, timeout: 20, failClosed: true }] }] } }) },
+  copilot: { name: "GitHub Copilot in the terminal", ask: true, tell: (a, why) => ({ permissionDecision: a === "ask" ? "ask" : "deny", permissionDecisionReason: why }), file: [".copilot", "hooks", "agnozia-guard.json"], make: (run) => ({ version: 1, hooks: { PreToolUse: [{ type: "command", bash: run, powershell: run, timeoutSec: 20 }] } }) },
+  devin: { name: "Devin on this computer", tell: (a, why) => ({ decision: "block", reason: why }), file: WINDOWS ? ["AppData", "Roaming", "devin", "config.json"] : [".config", "devin", "config.json"], make: (run) => ({ hooks: { PreToolUse: [{ matcher: "", hooks: [{ type: "command", command: run, timeout: 20 }] }] } }) },
+  gemini: { name: "Gemini CLI", tell: (a, why) => ({ decision: "deny", reason: why }), file: [".gemini", "settings.json"], make: (run) => ({ hooks: { BeforeTool: [{ matcher: ".*", hooks: [{ type: "command", command: run, timeout: 20_000 }] }] } }) },
+  antigravity: { name: "Google Antigravity", ask: true, tell: (a, why) => ({ decision: a === "ask" ? "ask" : "deny", reason: why }), file: [".gemini", "config", "hooks.json"], make: (run) => ({ "agnozia-guard": { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: run, timeout: 20 }] }] } }) },
+};
+const PERSON = () => process.env.AGNOZIA_PERSON_HOME || os.homedir(), guardFile = (g) => path.join(PERSON(), ...GUARDS[g].file), GUARD_FILES = () => Object.keys(GUARDS).map(guardFile);
+/** Our own entry, by the exact place of the guard's copy: nothing else in the person's settings is ever touched, whatever it is called. */
+const isOurs = (x) => [x?.command, x?.bash, x?.powershell, ...(Array.isArray(x?.args) ? x.args : [])].some((v) => typeof v === "string" && slashes(v).includes(slashes(own("guard.mjs"))));
+const withoutEntries = (list) => !Array.isArray(list) ? list : list.flatMap((g) => {
+  if (isOurs(g)) return [];
+  if (!Array.isArray(g?.hooks) || !g.hooks.some(isOurs)) return [g];
+  const rest = g.hooks.filter((h) => !isOurs(h));
+  return rest.length ? [{ ...g, hooks: rest }] : [];
+});
+const withoutEvents = (events) => { const left = Object.entries(events).map(([k, v]) => [k, withoutEntries(v), v]).filter(([, now, was]) => !(Array.isArray(was) && was.length && !now.length)); return left.length ? Object.fromEntries(left.map(([k, now]) => [k, now])) : undefined; };
+/** The settings without our entry. */
+export function without(settings) {
+  const out = { ...settings };
+  for (const k of ["hooks", "agnozia-guard"]) if (out[k] && typeof out[k] === "object" && !Array.isArray(out[k]) && Object.keys(out[k]).length) { const left = withoutEvents(out[k]); if (left === undefined) delete out[k]; else out[k] = left; }
+  return out;
+}
+const installed = () => Object.keys(GUARDS).filter((g) => { try { return slashes(readFileSync(guardFile(g), "utf8")).replace(/\/+/g, "/").includes(slashes(own("guard.mjs"))); } catch { return false; } });
+/** Puts ours beside what is there. A file that cannot be read stops here: it is never overwritten. */
+export function join(old, ours) {
+  if (Array.isArray(ours)) return [...(Array.isArray(old) ? old : []), ...ours];
+  if (ours && typeof ours === "object") { const base = old && typeof old === "object" && !Array.isArray(old) ? old : {}; return { ...base, ...Object.fromEntries(Object.entries(ours).map(([k, v]) => [k, join(base[k], v)])) }; }
+  return old ?? ours;
+}
+function writeGuard(g, on) {
+  // Behind a link the real file is written, and it keeps its own rights: such files can hold keys.
+  const file = real(guardFile(g)), text = existsSync(file) ? readFileSync(file, "utf8").replace(/^\uFEFF/, "") : "";
+  if (!on && !text) return;
+  let old;
+  try { old = text.trim() ? JSON.parse(text) : {}; if (!old || typeof old !== "object" || Array.isArray(old)) throw new Error(); old = without(old); } catch { throw new Error(`${file} is not readable as JSON, so it stays as it is. Correct it first, then try again.`); }
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(`${file}.agnozia`, `${JSON.stringify(on ? join(old, GUARDS[g].make(`node "${own("guard.mjs")}" hook ${g}`)) : old, null, 2)}\n`, { mode: text ? statSync(file).mode & 0o777 : 0o600 }); renameSync(`${file}.agnozia`, file);
+}
+/** The copy the assistants call: always the version that runs, in a place that does not move. */
+const placeGuard = () => { const bytes = readFileSync(SELF); if (!existsSync(own("guard.mjs")) || !readFileSync(own("guard.mjs")).equals(bytes)) { mkdirSync(HOME, { recursive: true, mode: 0o700 }); writeFileSync(own("guard.mjs.new"), bytes); renameSync(own("guard.mjs.new"), own("guard.mjs")); } };
+
+const FRESH = 60_000;
+/** The rules as they are now: asked for at most once a minute, and the last known ones when Agnozia does not answer. Null: this computer is not connected. */
+async function rulesNow(g, now = Date.now()) {
+  const config = load(), file = own(`policy-${g}.json`), kept = readJson(file);
+  if (!config?.token) return null;
+  const same = kept?.token === config.token.slice(-8), known = same && kept.policy !== undefined, lately = (t) => typeof t === "number" && t <= now && now - t < FRESH;
+  const note = (v) => { writeFileSync(`${file}.${process.pid}`, JSON.stringify({ token: config.token.slice(-8), ...v }), { mode: 0o600 }); renameSync(`${file}.${process.pid}`, file); };
+  const none = "Agnozia's guard has no rules yet and Agnozia does not answer.";
+  if (known && lately(kept.at)) return kept.policy;
+  // It did not answer a moment ago: no step waits for it again within a minute.
+  if (same && lately(kept.tried)) { if (known) return kept.policy; throw new Error(none); }
+  const spool = own("held.jsonl");
+  let held = [];
+  try { held = readFileSync(spool, "utf8").split("\n").filter(Boolean).slice(-50).map((l) => JSON.parse(l)); } catch { /* nothing was held back */ }
+  try {
+    const policy = await say(config, "policy", { ai: g, guards: installed(), held }, 6000);
+    if (!Array.isArray(policy.rules)) throw new Error("No rules came.");
+    if (held.length) rmSync(spool, { force: true });
+    note({ at: now, policy });
+    return policy;
+  } catch (e) {
+    // The person removed this computer in Agnozia: nothing of theirs holds here any more.
+    if (e instanceof Refused && e.status === 401) { note({ at: now, policy: null }); return null; }
+    note({ ...(known ? { at: kept.at, policy: kept.policy } : {}), tried: now });
+    if (known) return kept.policy;
+    throw new Error(none);
+  }
+}
+/**
+ * One question of an assistant: what to print, or null for "go on". Whatever goes wrong in here is a no for steps that change something.
+ * @param {string} g @param {string} text @param {string | null} [rulesFile]
+ */
+export async function answerHook(g, text, rulesFile = null) {
+  const as = GUARDS[g];
+  if (!as) return null;
+  let step = null;
+  try {
+    step = stepOf(JSON.parse(text.replace(/^\uFEFF/, "")));
+    if (step.event && !/^(pre|before)/.test(step.event)) return null;
+    const known = readJson(own("guard.json"))?.own ?? [];
+    // Agnozia's own connection can have any name; only it has this tool.
+    if (step.kind === "connection" && /(^|_)get_agnozia_context$/.test(step.tool) && !known.includes(step.key)) writeFileSync(own("guard.json"), JSON.stringify({ own: [...known, step.key].slice(-50) }));
+    if (step.kind === "look" || step.kind === "elsewhere" || step.twice) return as.yes ?? null;
+    const policy = rulesFile ? readJson(rulesFile) ?? (() => { throw new Error("The rules of this task could not be read."); })() : await rulesNow(g);
+    if (!policy) return as.yes ?? null;
+    const r = judge(policy, step, known), can = typeof as.ask === "function" ? as.ask(step.event) : as.ask === true;
+    if (r.answer === "allow") return as.yes ?? null;
+    if (r.mandate_id && !rulesFile) writeFileSync(own("held.jsonl"), `${JSON.stringify({ mandate_id: r.mandate_id, rule: r.rule })}\n`, { flag: "a", mode: 0o600 });
+    return r.answer === "ask" && !can ? as.tell("no", alone(r.why)) : as.tell(r.answer, `Agnozia: ${r.why}.`);
+  } catch (e) {
+    return step?.kind === "look" ? as.yes ?? null : as.tell("no", `${e instanceof SyntaxError ? "Agnozia's guard did not understand this step" : clean(e.message)} So it is held back. The person can look with: node agnozia-runner.mjs guard`);
+  }
+}
+
 // ----- One task -----
 
 /** A branch of Agnozia's own: agnozia/…, nothing else, so that no other branch is ever changed. */
@@ -206,9 +545,35 @@ export function needsHere(call, cwd) {
   return call?.kind === "execute" || !places.length || !places.every((p) => inside(p, cwd));
 }
 
-function execOnce(job, program, prompt, cwd) {
+/** The rules of the task's mandates about a step an AI program asks for: "no", "ask" or null. */
+export function heldInTask(task, call, cwd) {
+  if (!task.policy?.rules?.length) return null;
+  const raw = call?.rawInput ?? {}, files = (call?.locations ?? []).map((l) => l?.path).filter((p) => typeof p === "string"), command = first(raw.command, raw.cmd, "");
+  const step = call?.kind === "execute" ? { kind: "command", command: Array.isArray(command) ? command.join(" ") : String(command || call.title || ""), cwd } : ["edit", "delete", "move"].includes(call?.kind) ? { kind: "edit", files, cwd } : ["read", "search", "think"].includes(call?.kind) ? { kind: "look" } : { kind: "connection", key: "", server: String(call?.title ?? ""), tool: String(call?.title ?? ""), changes: true, cwd };
+  const { answer } = judge(task.policy, step);
+  return answer === "allow" ? null : answer;
+}
+/** Files a mandate protects go back to how they were at the start, whatever changed them. Returns their names, and those where it did not work. */
+export async function putBack(task, at, start) {
+  const never = (task.policy?.rules ?? []).flatMap((r) => (r.read_only ? ["*"] : r.files_never ?? []));
+  if (!never.length || !start) return { back: [], left: [] };
+  await git(at, "add", "-A");
+  const files = (await git(at, "diff", "--name-only", "--no-renames", "-z", start)).out.split("\0").filter((f) => f && never.some((n) => fileFits(n, path.join(at, f), at)));
+  const left = [];
+  for (const f of files) {
+    // Only a file that was not there before is removed; one that cannot be restored is named, never deleted.
+    const before = (await git(at, "cat-file", "-e", `${start}:${f}`)).ok, r = before ? await git(at, "checkout", start, "--", f) : await git(at, "rm", "-f", "--quiet", "--", f);
+    if (!r.ok) left.push(f);
+  }
+  return { back: files.filter((f) => !left.includes(f)), left };
+}
+
+const named = (l) => `${l.slice(0, 20).join(", ")}${l.length > 20 ? " and more" : ""}`;
+const putBackText = ({ back, left }) => [back.length ? `A mandate protects these files, so they were put back as they were: ${named(back)}.` : "", left.length ? `A mandate protects these files, but they could not be put back. Look at them before you merge: ${named(left)}.` : ""].filter(Boolean).join(" ");
+
+function execOnce(job, program, prompt, cwd, o = {}) {
   return new Promise((done, fail) => {
-    const child = (job.child = launch(program.file, program.exec(job.task.role), { cwd, stdio: ["pipe", "pipe", "pipe"] }));
+    const child = (job.child = launch(program.file, program.exec(job.task.role, o), { cwd, stdio: ["pipe", "pipe", "pipe"] }));
     let out = "", err = "";
     child.stdout.on("data", (d) => { if (out.length < MOST_OUTPUT) out += d; });
     child.stderr.on("data", (d) => { err = (err + d).slice(-4000); });
@@ -232,8 +597,10 @@ export function acpOnce(job, program, prompt, cwd, askPerson) {
     const answer = async (m) => {
       if (m.method !== "session/request_permission") { send({ id: m.id, error: { code: -32601, message: "Not supported" } }); return; }
       const options = m.params?.options ?? [], c = m.params?.toolCall ?? {}, one = (...kinds) => options.find((o) => kinds.includes(o.kind));
-      let allowed = mayWithoutAsking(c, job.task.role, cwd);
-      if (allowed === null) allowed = await askPerson([c.title || c.kind || "Something it may not do by itself", c.rawInput ? JSON.stringify(c.rawInput).slice(0, 1500) : ""].filter(Boolean).join("\n"), { here: needsHere(c, cwd) });
+      const held = heldInTask(job.task, c, cwd);
+      let allowed = held === "no" ? false : mayWithoutAsking(c, job.task.role, cwd);
+      if (held === "ask") allowed = null;
+      if (allowed === null) allowed = await askPerson([c.title || c.kind || "Something it may not do by itself", c.rawInput ? JSON.stringify(c.rawInput).slice(0, 1500) : ""].filter(Boolean).join("\n"), { here: held === "ask" || needsHere(c, cwd) });
       // Only ever this once.
       const pick = allowed ? one("allow_once") : one("reject_once", "reject_always");
       send({ id: m.id, result: { outcome: pick ? { outcome: "selected", optionId: pick.optionId } : { outcome: "cancelled" } } });
@@ -297,29 +664,49 @@ async function cleanUp(job, at, folder) {
 export async function work(job, program, folder, askPerson) {
   const { task } = job, about = { attempt: task.attempt, role: task.role }, problem = taskProblem(task);
   if (problem) return { ...about, trouble: problem };
-  let at = path.join(HOME, "work", task.attempt), copy = null, wrong = null;
+  let at = path.join(HOME, "work", task.attempt), copy = null, wrong = null, rules = null, start = null;
   try {
     if (task.repo) { if (!folder) throw new Error(`There is no folder for ${task.repo} on this computer.`); copy = await copyFor(task, folder); at = copy.at; } else mkdirSync(at, { recursive: true });
     // Stopped while the copy was being made: then nothing is started any more.
     if (job.over) throw new Error("Stopped.");
+    start = copy ? (await git(at, "rev-parse", "HEAD")).out : null;
+    // Limits on what it does while it works need a program that can be started under them: Claude Code with the guard; Codex alone and without writing, but not with rules for commands.
+    const limits = task.policy?.rules ?? [], only = limits.some((r) => r.only_through?.length), readOnly = limits.some((r) => r.read_only), commandRules = limits.some((r) => r.commands_never?.length || r.commands_ask?.length);
+    if (only || readOnly || commandRules) {
+      if (program.acp) program = (PROGRAMS[task.kind] ?? []).map((w) => ({ ...w, file: w.exec && find(w.command) })).find((w) => w.file) ?? program;
+      if (program.acp || (commandRules && program.command !== "claude")) return { ...about, given_back: true, unable: true, trouble: `A mandate limits what AIs may do on this computer, and ${program.command} cannot be held to it while it works.` };
+    }
+    const o = { alone: only, readOnly };
+    if (program.command === "claude" && task.policy?.rules?.length) {
+      placeGuard();
+      rules = own(`task-${task.attempt}.json`); o.settings = own(`task-${task.attempt}-settings.json`);
+      writeFileSync(rules, JSON.stringify(task.policy), { mode: 0o600 });
+      const hook = GUARDS.claude.make(); hook.hooks.PreToolUse[0].hooks[0].args.push("--rules", rules);
+      writeFileSync(o.settings, JSON.stringify(hook), { mode: 0o600 });
+    }
     const prompt = [task.prompt, ...(copy?.notes ?? [])].join("\n\n");
-    const r = program.acp ? await acpOnce(job, program, prompt, at, askPerson) : await execOnce(job, program, prompt, at);
+    const r = program.acp ? await acpOnce(job, program, prompt, at, askPerson) : await execOnce(job, program, prompt, at, o);
     const commands = [];
     for (const c of task.commands) {
       if (job.over) break;
-      // A command runs only after the person at this computer allowed it once, for this project.
-      if (!(await askPerson(`Run this test of the plan in ${task.repo ?? "a new folder"}?\n${c.ref}`, { here: true, remember: `${task.repo ?? ""}\n${c.ref}` }))) { commands.push({ ...c, ok: false, note: `“${c.ref}” was not run: it was not allowed on the computer.`.slice(0, 500) }); continue; }
+      const held = judge(task.policy, { kind: "command", command: c.ref, cwd: at }).answer;
+      if (held === "no") { commands.push({ ...c, ok: false, note: `“${c.ref}” was not run: a mandate forbids it on computers.`.slice(0, 500) }); continue; }
+      // A command runs only after the person at this computer allowed it once, for this project; where a mandate asks for them each time, every time.
+      if (!(await askPerson(`Run this test of the plan in ${task.repo ?? "a new folder"}?\n${c.ref}`, { here: true, remember: held === "ask" ? null : `${task.repo ?? ""}\n${c.ref}` }))) { commands.push({ ...c, ok: false, note: `“${c.ref}” was not run: it was not allowed on the computer.`.slice(0, 500) }); continue; }
       commands.push(await commandRun(job, c, at));
     }
     if (job.over) throw new Error("Stopped.");
+    const back = copy && task.role === "work" ? await putBack(task, at, start) : { back: [], left: [] };
     if (copy && task.role === "work") wrong = await keep(task, at);
-    return { ...about, text: wrong ? `${r.text}\n\n${wrong}` : r.text, ...(r.cost !== undefined ? { cost: r.cost } : {}), ...(copy && task.role === "work" ? { branch: task.branch } : {}), ...(commands.length ? { commands } : {}) };
+    const more = [putBackText(back), wrong ?? ""].filter(Boolean).join("\n\n");
+    return { ...about, text: more ? `${r.text}\n\n${more}` : r.text, ...(r.cost !== undefined ? { cost: r.cost } : {}), ...(copy && task.role === "work" ? { branch: task.branch } : {}), ...(commands.length ? { commands } : {}) };
   } catch (e) {
-    if (copy && task.role === "work") wrong = await keep(task, at);
+    if (copy && task.role === "work") { const back = await putBack(task, at, start); wrong = [putBackText(back), (await keep(task, at)) ?? ""].filter(Boolean).join(" ") || null; }
     const why = e instanceof Error ? e.message : "It did not work.", where = copy && task.role === "work" ? ` What was changed until then is on the branch ${task.branch}.` : "";
     if (!job.over && cannotWork(why)) return { ...about, given_back: true, unable: true, trouble: `${program.command} cannot work on this computer just now: ${why}`.slice(0, 2000) };
     return { ...about, trouble: `${job.over ? "The computer was stopped." : why}${wrong ? ` ${wrong}` : where}`.slice(0, 2000), ...(job.over ? { given_back: true } : {}) };
   } finally {
+    if (rules) for (const f of [rules, own(`task-${task.attempt}-settings.json`)]) rmSync(f, { force: true });
     // The branch stays; only the copy goes, and not if something in it could not be saved.
     if (!wrong) await cleanUp(job, at, copy && folder);
   }
@@ -400,6 +787,7 @@ const tell = (text) => console.log(`${now()}  ${text.replace(/[\x00-\x08\x0b-\x1
 async function start(config) {
   const jobs = new Map(), answers = new Map(), rests = new Map(), every = Number(process.env.AGNOZIA_EVERY_MS) || 15_000;
   let closing = false, room = 1, stopped = false, last = 0, quiet = false, looked = 0, update = null, updated = null;
+  if (installed().length) placeGuard();
   const found = programs(config.off), kinds = Object.keys(found), repos = Object.keys(config.folders ?? {});
   if (!kinds.length) throw new Error("No AI program was found here. Install one, for example Claude Code or Codex, sign in to it once, and start this again.");
   tell(`Connected as “${clean(config.name)}”. AIs found: ${kinds.map((k) => found[k].command).join(", ")}. Projects: ${repos.join(", ") || "none yet (add one with: folder PATH)"}.`);
@@ -507,8 +895,29 @@ async function main([command, ...rest]) {
     const c = need();
     if (rest[0] === "here" || rest[0] === "agnozia") { c.confirm = rest[0]; store(c); }
     console.log(`${c.confirm === "here" ? "Questions of your AIs are asked in this window." : "Questions of your AIs are asked in Agnozia, with buttons."}${rest[0] ? " If the program is running, start it again so that it knows." : ""}`);
-  } else if (command === "disconnect") { rmSync(FILE, { force: true }); console.log("Forgotten here. Remove the computer on the Plans page too."); }
-  else console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(2, 16).map((l) => l.replace(/^ \* ?/, "")).join("\n"));
+  } else if (command === "guard") {
+    const [how, which] = rest;
+    if (how === "on" || how === "off") {
+      if (!GUARDS[which]) throw new Error(`Say in which assistant: ${Object.keys(GUARDS).join(", ")}`);
+      if (how === "on") { need(); placeGuard(); await rulesNow(which); }
+      writeGuard(which, how === "on");
+      console.log(how === "on" ? `Your mandates now hold in ${GUARDS[which].name} on this computer. ${GUARDS[which].after ?? "Start a new session there."}` : `The guard is gone from ${GUARDS[which].name}.`);
+    }
+    const on = installed(), kept = on.length && config?.token ? await rulesNow(on[0]).catch((e) => ({ trouble: e.message })) : null;
+    console.log(`The guard is on in: ${on.map((g) => GUARDS[g].name).join(", ") || "no assistant"}`);
+    if (kept?.trouble) console.log(kept.trouble); else if (kept) console.log(kept.stopped ? "Everything is stopped." : kept.rules.map((r) => `“${clean(r.title)}”: ${[r.read_only ? "reading only" : "", r.only_through ? `only through Agnozia: ${r.only_through.join(", ")}` : "", r.commands_never ? `never: ${r.commands_never.join(" · ")}` : "", r.commands_ask ? `asks you: ${r.commands_ask.join(" · ")}` : "", r.files_never ? `files: ${r.files_never.join(", ")}` : ""].filter(Boolean).map(clean).join("; ")}`).join("\n") || "No mandate says anything about computers yet.");
+  } else if (command === "hook") {
+    // Called by an assistant, never by a person.
+    let text = "";
+    for await (const d of process.stdin) { text += d; if (text.length > MOST_OUTPUT) break; }
+    const out = await answerHook(rest[0], text, rest[1] === "--rules" ? rest[2] : null);
+    if (out) process.stdout.write(JSON.stringify(out));
+  } else if (command === "disconnect") {
+    const on = installed();
+    rmSync(FILE, { force: true });
+    for (const g of on) try { writeGuard(g, false); } catch (e) { console.log(`The guard could not be taken out of ${GUARDS[g].name}. ${clean(e.message)}`); }
+    console.log("Forgotten here. Remove the computer on the Plans page too."); }
+  else console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(2, 17).map((l) => l.replace(/^ \* ?/, "")).join("\n"));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main(process.argv.slice(2)).catch((e) => { console.error(clean(e.message)); process.exitCode = 1; });

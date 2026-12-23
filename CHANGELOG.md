@@ -1,5 +1,14 @@
 # Changes
 
+## 1.4.0 (23 December 2026)
+
+Your mandates hold on this computer:
+
+- `guard on <assistant>`: a coding assistant you start yourself asks this program before each step. It answers from your published mandates: apps that go only through Agnozia, commands that are never run or need you, files that are never changed, reading only, and “Stop everything”. `guard` shows where it is on, `guard off` takes it away. It writes one entry into that assistant's own settings file and leaves the rest as it is.
+- The rules are fetched at most once a minute. Agnozia hears which rule held something back and in which assistant, never the command, the file or a text.
+- Tasks of plans follow the same rules. Where a mandate limits commands, only Claude Code gets the task; where it sends apps only through Agnozia or allows reading only, Codex too, and both start without your other connections. Other AI programs cannot be held to that and do not get it. Protected files are put back before the work is saved.
+- A guard is a rail, not a wall: it compares names and patterns, and cannot see what a script does inside.
+
 ## 1.3.0 (22 December 2026)
 
 The open points of the security review are closed (see SECURITY-REVIEW.md):

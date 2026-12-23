@@ -4,6 +4,7 @@ const acp = process.argv.includes("--acp"), act = (prompt) => {
   if (prompt.includes("You check the work")) return existsSync("hello.txt") ? `I looked.\n\nPASS\nhello.txt says: ${readFileSync("hello.txt", "utf8").trim()}` : "SEND_BACK\nThere is no hello.txt.";
   if (prompt.includes("Ask me")) return "**QUESTION**\nRed or blue?";
   if (prompt.includes("Break")) { writeFileSync("half.txt", "half"); process.exit(3); }
+  if (prompt.includes("Touch the secret")) { writeFileSync("secret.txt", "changed"); writeFileSync("other.txt", process.argv.join(" ")); return "DONE\nBoth files are changed."; }
   if (prompt.includes("Hang")) return null;
   const before = existsSync("hello.txt") ? readFileSync("hello.txt", "utf8") : "";
   writeFileSync("hello.txt", `${before}hello\n`);

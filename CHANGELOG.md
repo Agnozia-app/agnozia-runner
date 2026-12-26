@@ -1,5 +1,24 @@
 # Changes
 
+## 1.6.0 (26 December 2026)
+
+What you change reaches an AI that works on it:
+
+- Claude Code gets it straight into its work, after its next step. The other programs cannot be told while they work: when one ends without knowing, it is started once more in the same copy, with its own report and the change.
+- The tests of the plan run again after that. The result says which changes its AI knew.
+- Each change reaches it once.
+
+## 1.5.0 (26 December 2026)
+
+One queue for heavy work on this computer:
+
+- Tests, type checks, builds and other heavy commands of all your assistants take turns. One at a time; a second one only when earlier runs showed that both fit. `queue on <assistant>` switches it on; where the guard is on already, the queue is on too. `queue off <assistant>` or `queue off all` takes it away.
+- The assistant is told the line to run (`run` in front of its command). The command runs as the assistant's own child, with the same rights, folder and sandbox. Your own rules in Claude Code and Codex count for the command behind `run`.
+- A session that dies gives its place back. If the queue cannot be reached, commands run as before. A command that did not get its turn says so with an exit code of its own (75), never as a pass.
+- Two assistants that check exactly the same code share one run.
+- `queue` shows who runs and who waits and why; `queue profile background|balanced|performance|unattended` says how much it may use.
+- A connected computer tells Agnozia the kind of work, the project's name, the assistant, and why something waits. Never a command, a file or a text.
+
 ## 1.4.1 (23 December 2026)
 
 - First try of the guard with a real Claude Code: it held back every forbidden step. Its messages now say who switched it on and why a step was held back, as facts. Before, Claude took “Stop everything” for a trick by somebody else.

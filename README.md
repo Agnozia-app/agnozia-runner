@@ -19,6 +19,8 @@ node agnozia-runner.mjs guard on claude  your mandates also hold for an assistan
                                          (also codex, copilot, cursor, grok; off: take it away; guard: where it is on)
 node agnozia-runner.mjs queue on claude  tests, builds and other heavy commands of your assistants take turns
                                          (off: as before; queue: who runs and who waits)
+node agnozia-runner.mjs monitor          can this computer take more heavy work, what limits it, what helps
+                                         (on: keep measuring; tray: a sign beside the clock; remove: take it away)
 node agnozia-runner.mjs disconnect       forget the connection on this computer, and take the guard away
 ```
 
@@ -33,6 +35,7 @@ node agnozia-runner.mjs disconnect       forget the connection on this computer,
 - What it sends to Agnozia names no folder of your computer and not its name (it is "Windows computer", "Mac computer" or "Linux computer" unless you set `AGNOZIA_NAME`), and only the last 300 characters of an error.
 - **The guard** is off until you switch it on for an assistant. It then writes one entry into that assistant's own settings file and leaves the rest as it is. The assistant asks it before each step; it
   answers from your published mandates. Agnozia hears which rule held something back and in which assistant, never the command, the file or a text. The steps: https://www.agnozia.app/guard
+- **The monitor** answers without an account and sends nothing. Only `monitor connect CODE` sends something: free memory, load, the version and one word for the room.
 - **The queue** is off until you switch it, or the guard, on for an assistant. It listens on a named pipe or socket on this computer that only you can open, never on a network. The command itself still runs
   as a child of the assistant that asked for it. Agnozia hears the kind of work, the project's name and the assistant, never the command.
 - At most 4 tasks run at once, whatever the server asks for. `AGNOZIA_AT_ONCE` changes this, from 1 to 20.

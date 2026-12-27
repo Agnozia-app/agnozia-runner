@@ -1,5 +1,15 @@
 # Changes
 
+## 1.7.0 (27 December 2026)
+
+The room on this computer:
+
+- `monitor` says in one answer whether this computer can take one more heavy task, what limits it, and what helps. It needs no account and sends nothing.
+- `monitor on` keeps measuring (one line a minute, kept for seven days, only on this computer), `monitor history` shows typical and highest use, `monitor tray` puts a small sign beside the clock on Windows. It also shows what the measuring itself costs.
+- `monitor connect CODE` shows the room in your list of computers. Such a computer gets no tasks; nobody can change that from Agnozia. Sent are free memory, load, the version, and one word: yes, memory, processor, disk, heat or turn.
+- `monitor remove` ends it and takes away what it wrote. Assistants may look, but not switch anything.
+- Not tried on a Mac or with Linux yet. The graphics card is measured only with NVIDIA; the temperature on Windows is one sensor of the board.
+
 ## 1.6.0 (26 December 2026)
 
 What you change reaches an AI that works on it:

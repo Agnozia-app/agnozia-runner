@@ -11,6 +11,7 @@
  *   node agnozia-runner.mjs confirm here        answer the questions of your AIs in this window, not in Agnozia (agnozia: again)
  *   node agnozia-runner.mjs guard on claude     let your mandates hold in an assistant you start yourself (off: not any more; guard alone: where it is on)
  *   node agnozia-runner.mjs queue on claude     tests, builds and other heavy commands of your assistants take turns on this computer (off: as before; queue alone: who runs and who waits)
+ *   node agnozia-runner.mjs monitor             can this computer take more heavy work, what limits it, and what helps (on: keep measuring, tray: a small sign beside the clock on Windows)
  *   node agnozia-runner.mjs disconnect          forget the connection on this computer
  *
  * What it never does: work in a folder you did not name, change or push your main branch, switch off the safety questions of an AI program, or send your passwords and keys anywhere.
@@ -22,13 +23,13 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { createInterface } from "node:readline";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { connect, createServer as createPipe } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.6.0";
+export const VERSION = "1.7.0";
 const PUBLIC_KEY = "MCowBQYDK2VwAyEAS+I/RbQ6tpPGFlxRSBO6onrnPFTJHuSazhlG53RoqdM=";
 const WINDOWS = process.platform === "win32", HOME = process.env.AGNOZIA_HOME || path.join(os.homedir(), ".agnozia"), FILE = path.join(HOME, "runner.json");
 const LONGEST = 3 * 60 * 60_000, MOST_OUTPUT = 20_000_000, GIGABYTE = 1024 ** 3;
@@ -320,10 +321,10 @@ function unwrapped(words, targets, deep) {
   // Our own queue in front of a command: what counts is the command behind it. Only the real program is ours, wherever else a file of that name lies: another one counts as what it is, a program
   // somebody runs, together with the command behind it.
   const at = p === "node" ? rest.findIndex((x) => /(^|[\\/])(agnozia-runner|guard)\.mjs$/.test(x)) : -1;
-  if (at >= 0 && (rest[at + 1] === "run" || rest[at + 1] === "queue")) {
+  if (at >= 0 && /^(run|queue|monitor)$/.test(rest[at + 1])) {
     const ours = at === 0 && /^node(\.exe)?$/i.test(w[0]) && ourProgram(rest[0]), inner = rest.slice(at + 2), front = words.slice(0, words.length - w.length);
     let c;
-    if (rest[at + 1] === "queue") c = [{ program: "agnozia-queue", words: ["agnozia-queue", ...inner], targets, set, folder }];
+    if (rest[at + 1] !== "run") c = [{ program: "agnozia-queue", words: ["agnozia-queue", ...(rest[at + 1] === "monitor" ? [`monitor:${inner[0] ?? ""}`, ...inner.slice(1)] : inner)], targets, set, folder }];
     else {
       while (inner[0]?.startsWith("--")) { const o = inner.shift(); if (o === "--only") inner.shift(); if (o === "--") break; }
       c = inner.length ? unwrapped(inner, targets, deep) : [];
@@ -357,7 +358,7 @@ function cliLooks(c, alsoHere) {
   }
   return !pos.length || pos.some((x, i) => LOOK_VERB.test(x) || (alsoHere && HERE_VERB.test(x) && i < 2));
 }
-const CHANGES_QUEUE = /^(on|off|profile|heavy|light|forget|first)$/;
+const CHANGES_QUEUE = /^(on|off|profile|heavy|light|forget|first|monitor:(?!$|history$|json$).*)$/;
 /** A command that only looks. In doubt it does not. */
 function looking(c, clis = []) {
   const [, a, ...more] = c.words, w = c.words.slice(1);
@@ -717,10 +718,10 @@ export async function serveQueue({ every = 1000, idle = 60_000, sync = true, mea
   const load = () => { const t = os.cpus().reduce((s, c) => ({ idle: s.idle + c.times.idle, all: s.all + Object.values(c.times).reduce((x, y) => x + y, 0) }), { idle: 0, all: 0 }); cpus.push(t); if (cpus.length > 11) cpus.shift(); const a = cpus[0], all = t.all - a.all; return all > 0 ? 1 - (t.idle - a.idle) / all : 0; };
   let cpu = load();
   const used = () => { const r = running(); return r.length ? Math.max(0, Math.min(...r.map((j) => j.started)) && Math.max(...r.map((j) => j.free0)) - free) : 0; };
-  const show = (j) => ({ id: j.id, label: j.label, kind: j.kind, project: j.project, assistant: j.assistant, heavy: j.heavy, quiet: Boolean(j.quiet), asked: j.asked, ...(j.started ? { started: j.started } : {}), usual_ms: j.usual, ...(j.why ? { why: j.why } : {}), ...(j.joined?.length ? { shared_by: j.joined.length + 1 } : {}), ...(j.exception ? { exception: true } : {}) });
-  const state = () => ({ at: Date.now(), last_id: next, memory_mb: Math.round(total), free_mb: Math.round(free), keep_mb: keepFree(limitsOf(queueSettings()), total), cpu: Math.round(cpu * 100) / 100, cores, profile: queueSettings().profile, careful: careful > Date.now(), running: running().map(show), waiting: waiting().map(show) });
+  const show = (j) => ({ id: j.id, label: j.label, kind: j.kind, project: j.project, assistant: j.assistant, heavy: j.heavy, quiet: Boolean(j.quiet), asked: j.asked, ...(j.started ? { started: j.started } : {}), usual_ms: j.usual, est_mb: j.est, known: j.known, ...(j.why ? { why: j.why } : {}), ...(j.joined?.length ? { shared_by: j.joined.length + 1 } : {}), ...(j.exception ? { exception: true } : {}) });
+  const state = () => ({ at: Date.now(), last_id: next, memory_mb: Math.round(total), free_mb: Math.round(free), keep_mb: keepFree(limitsOf(queueSettings()), total), cpu: Math.round(cpu * 100) / 100, cores, profile: queueSettings().profile, careful: careful > Date.now(), tight, used_mb: Math.round(used()), running: running().map(show), waiting: waiting().map(show) });
   const keepHistory = (j, more) => {
-    const line = { id: j.id, label: j.label, kind: j.kind, project: j.project, assistant: j.assistant, session: j.session, asked: j.asked, started: j.started ?? null, ended: Date.now(), wait_ms: (j.started ?? Date.now()) - j.asked, run_ms: j.started ? Date.now() - j.started : null, low_free_mb: j.low === undefined ? null : Math.round(j.low), high_cpu: j.high === undefined ? null : Math.round(j.high * 100) / 100, ...(j.exception ? { exception: true } : {}), ...more };
+    const line = { id: j.id, label: j.label, kind: j.kind, project: j.project, assistant: j.assistant, session: j.session, asked: j.asked, started: j.started ?? null, ended: Date.now(), wait_ms: (j.started ?? Date.now()) - j.asked, run_ms: j.started ? Date.now() - j.started : null, low_free_mb: j.low === undefined ? null : Math.round(j.low), high_cpu: j.high === undefined ? null : Math.round(j.high * 100) / 100, ...(j.known ? { est_mb: j.est } : {}), usual_ms: j.usual, ...(j.exception ? { exception: true } : {}), ...more };
     let before = [];
     try { before = readFileSync(qfile("history.jsonl"), "utf8").split("\n").filter(Boolean); } catch { /* the first */ }
     keep(qfile("history.jsonl"), `${[...before.slice(-499), JSON.stringify(line)].join("\n")}\n`);
@@ -840,7 +841,7 @@ export async function serveQueue({ every = 1000, idle = 60_000, sync = true, mea
   /** Agnozia is told what runs and what waits, when it changes: kinds of work and names of projects, never a command or a file. Only where this computer is connected. */
   async function report(last = false) {
     const config = connection();
-    if (!config?.token || queueSettings().share === false || (!last && Date.now() - sent.at < 15_000)) return;
+    if (!config?.token || config.monitor || queueSettings().share === false || (!last && Date.now() - sent.at < 15_000)) return;
     const s = state(), few = (j) => ({ kind: j.kind, project: j.project, assistant: j.assistant, since: new Date(j.started ?? j.asked).toISOString(), ...(j.why ? { why: j.why.slice(0, 200) } : {}) }), body = { running: last ? [] : s.running.slice(0, 20).map(few), waiting: last ? [] : s.waiting.slice(0, 20).map(few), free_mb: s.free_mb, memory_mb: s.memory_mb, cpu: s.cpu, profile: s.profile, version: VERSION }, text = JSON.stringify([body.running.length, body.waiting, body.running, body.profile]);
     if (text === sent.text && Date.now() - sent.at < 60_000 && !last) return;
     sent = { at: Date.now(), text };
@@ -1132,6 +1133,195 @@ async function showQueue([what, ...rest]) {
   console.log(`In turn on this computer: ${[...new Set([...installed(), ...Object.keys(GUARDS).filter(onlyQueue)])].filter((g) => !s.off.includes(g) && !s.off.includes("all")).map((g) => GUARDS[g].name).join(", ") || "no assistant yet (queue on claude)"} · ${s.profile}`);
   if (!st || !(st.running.length + st.waiting.length)) { console.log("Nothing heavy is running or waiting."); return; }
   console.log(`Running:\n${st.running.map((j) => `  ${by(j)}, for ${seconds(Date.now() - j.started)}${j.usual_ms ? ` of usually ${seconds(j.usual_ms)}` : ""}`).join("\n") || "  nothing"}\nWaiting:\n${st.waiting.map((j) => `  ${by(j)}, ${seconds(Date.now() - j.asked)}${j.why ? `: ${j.why}` : ""}`).join("\n") || "  nothing"}\nMemory: ${(st.free_mb / 1024).toFixed(1)} GB of ${(st.memory_mb / 1024).toFixed(1)} GB free, ${(st.keep_mb / 1024).toFixed(1)} GB stays free for you. Processor: ${Math.round(st.cpu * 100)} %`);
+}
+
+// ----- The room on this computer -----
+
+/**
+ * "Can this machine take another heavy task, what is limiting it and what can I do?" Works without an account and without the internet, and without the queue. `monitor` answers once. `monitor on` keeps a
+ * small process that measures every ten seconds and keeps one line a minute for a week, on this computer only. What cannot be measured without special rights is said, never guessed.
+ */
+const mfile = (name) => path.join(HOME, "monitor", name), GB = (mb) => `${(mb / 1024).toFixed(1)} GB`, KEPT = 7 * 24 * 60;
+const monitorSettings = () => readJson(mfile("settings.json")) ?? {}, monitorStatus = () => { const s = readJson(mfile("status.json")); return s && Date.now() - s.at < 45_000 && alive(s.pid) ? s : null; };
+const cpuTimes = () => os.cpus().reduce((s, c) => ({ idle: s.idle + c.times.idle, all: s.all + Object.values(c.times).reduce((x, y) => x + y, 0) }), { idle: 0, all: 0 });
+const cpuBetween = (a, b) => (b.all > a.all ? 1 - (b.idle - a.idle) / (b.all - a.all) : 0);
+const diskNow = () => { try { const s = statfsSync(HOME_DRIVE()); return { disk_free: Math.round((s.bavail * s.bsize) / MB), disk_total: Math.round((s.blocks * s.bsize) / MB) }; } catch { return {}; } }, HOME_DRIVE = () => (existsSync(HOME) ? HOME : os.homedir());
+/** Heat and graphics card, where the computer tells everybody. Costs more than the rest, so it is asked rarely. */
+async function slowNow() {
+  const out = {}, card = find("nvidia-smi"), told = (r) => (r?.ok ? r.out : "");
+  const [heat, gpu] = await Promise.all([
+    WINDOWS ? run("powershell", ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | Measure-Object -Property Temperature -Maximum).Maximum"], undefined, 20_000)
+      : process.platform === "darwin" ? run("pmset", ["-g", "therm"], undefined, 5000) : null,
+    card ? run(card, ["--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], undefined, 8000) : null,
+  ]);
+  if (WINDOWS) { const k = Number(told(heat)); if (k > 273 && k < 400) out.temp = Math.round(k - 273.15); }
+  else if (process.platform === "darwin") { const m = /CPU_Speed_Limit\s*=\s*(\d+)/.exec(told(heat)); if (m) out.slowed = Number(m[1]) < 100; }
+  else try { const all = readdirSync("/sys/class/thermal").filter((x) => x.startsWith("thermal_zone")).map((x) => Number(readFileSync(`/sys/class/thermal/${x}/temp`, "utf8")) / 1000).filter((x) => x > 0 && x < 130); if (all.length) out.temp = Math.round(Math.max(...all)); } catch { /* not told */ }
+  const g = told(gpu).split("\n")[0].split(",").map(Number);
+  if (g.length === 4 && g.every(Number.isFinite)) out.gpu = { busy: g[0] / 100, used_mb: g[1], total_mb: g[2], temp: g[3] };
+  return out;
+}
+const queueNow = async () => { const s = await toQueue(false); if (!s) return null; const m = await new Promise((r) => { const t = setTimeout(() => r(null), 3000); s.once("close", () => r(null)); lines(s, (x) => { clearTimeout(t); r(x); }); tellOver(s, { look: true }); }); s.destroy(); return m?.state ?? null; };
+/** What one more heavy command needs: the middle of what was measured here, or a careful guess. */
+export function typical(history) { const all = Object.values(history ?? {}).filter((l) => (l.peaks ?? []).length && !isLight(l)).map((l) => estimate(l, true).mb).sort((a, b) => a - b); return all.length ? { mb: all[Math.floor(all.length / 2)], measured: all.length } : { mb: 1500, measured: 0 }; }
+/**
+ * The answer, from numbers alone and by the same rules as the queue. s: free, total, disk_free, disk_total (MB), cpu (0 to 1), cores, temp, slowed, gpu. q: what the queue runs, or null. top: the programs that use most memory.
+ */
+export function roomOf(s, q, need, limits, top = []) {
+  const running = (q?.running ?? []).map((r) => ({ ...r, est: r.est_mb ?? 1500, known: r.known ?? 0, only: [] })), now = Date.now();
+  const r = admit([{ id: 0, heavy: true, est: need.mb, known: need.measured ? 2 : 0, asked: now, only: [] }], running, { free: s.free, total: s.total, cores: s.cores, cpu: s.cpu, used: q?.used_mb ?? 0, tight: q?.tight, careful: q?.careful }, limits, now);
+  const keep = keepFree(limits, s.total), out = { yes: true, limit: null, why: "", do: [], watch: [] }, no = (limit, why, ...help) => { out.yes = false; out.limit = limit; out.why = why; out.do = help.filter(Boolean); };
+  const big = top.slice(0, 3).map((p) => `${p.name} (${GB(p.mb)})`).join(", ");
+  if (s.disk_free < 2048) no("disk", `Only ${GB(s.disk_free)} of the disk is free. Builds and tests write files, and the system needs room too.`, "Free some disk space first: empty the trash, remove old downloads and builds.");
+  else if (s.slowed || s.temp >= 92) no("heat", s.slowed ? "The computer is too warm and slows itself down." : `The computer is at ${s.temp} °C.`, "Let it cool down: keep the air openings free, and end what keeps it busy.");
+  else if (!r.start) {
+    const why = r.why.get(0) ?? "", memory = s.free < keep + need.mb && s.cpu <= 0.9, heavy = running.filter((x) => x.heavy).length;
+    if (memory) no("memory", `${GB(s.free)} of memory is free. ${GB(keep)} stays free for you, and one more heavy command needs about ${GB(need.mb)}.`, heavy ? "Wait until the running command has ended; the queue starts the next one by itself." : "", big ? `Close what you do not need. The most memory is used by ${big}.` : "Close programs you do not need.");
+    else if (s.cpu > 0.6) no("processor", `The processor is ${Math.round(s.cpu * 100)} % busy.`, heavy ? "Wait until the running command has ended." : "End what keeps it busy, or wait a few minutes.");
+    else no(heavy ? "turn" : "memory", `${why[0]?.toUpperCase() ?? ""}${why.slice(1)}.`, heavy ? "Wait until it has ended; the queue starts the next one by itself." : "Close programs you do not need.");
+  } else out.why = `${GB(s.free)} of memory is free, one more heavy command needs about ${GB(need.mb)}, and the processor is ${Math.round(s.cpu * 100)} % busy.`;
+  if (out.limit !== "disk" && (s.disk_free < 10_240 || s.disk_free < s.disk_total * 0.05)) out.watch.push(`The disk is nearly full: ${GB(s.disk_free)} of ${GB(s.disk_total)} free.`);
+  if (out.limit !== "heat" && s.temp >= 82) out.watch.push(`It is warm: ${s.temp} °C.`);
+  if (out.yes && s.free < keep + need.mb) out.watch.push(`It fits only just: afterwards less than ${GB(keep)} may be free.`);
+  if (s.gpu && s.gpu.total_mb - s.gpu.used_mb < 1024) out.watch.push("The graphics card's memory is nearly full. That matters only for work that uses it.");
+  if (!need.measured) out.watch.push("How much your heavy work needs has not been measured yet: 1.5 GB is a careful guess.");
+  return out;
+}
+/** What was expected of measured runs and what they really needed. */
+export function foreseen(history) {
+  const all = history.filter((x) => x.est_mb && x.peak_mb).slice(-20), off = all.map((x) => Math.abs(x.est_mb - x.peak_mb) / x.peak_mb), avg = (l) => Math.round(l.reduce((a, b) => a + b, 0) / l.length);
+  return all.length ? { runs: all.length, expected_mb: avg(all.map((x) => x.est_mb)), needed_mb: avg(all.map((x) => x.peak_mb)), off: Math.round((off.reduce((a, b) => a + b, 0) / off.length) * 100), too_low: all.filter((x) => x.peak_mb > x.est_mb).length } : null;
+}
+const jsonLines = (file) => { try { return readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { return []; } };
+async function biggest() {
+  const r = WINDOWS ? await run("tasklist", ["/fo", "csv", "/nh"], undefined, 15_000) : await run("ps", ["-axo", "rss=,comm="], undefined, 10_000), sum = new Map();
+  for (const l of r.out.split("\n")) {
+    const m = WINDOWS ? /^"([^"]+)".*,"([\d.,\s\u00a0]+)\s*\w+"\s*$/.exec(l.trim()) : /^\s*(\d+)\s+(.+)$/.exec(l); if (!m) continue;
+    const name = (WINDOWS ? m[1].replace(/\.exe$/i, "") : path.basename(m[2])).slice(0, 40), mb = (WINDOWS ? Number(m[2].replace(/\D/g, "")) : Number(m[1])) / 1024; sum.set(name, (sum.get(name) ?? 0) + mb);
+  }
+  return [...sum].map(([name, mb]) => ({ name: clean(name), mb: Math.round(mb) })).filter((x) => !/^(memory compression|system|registry|kernel_task)$/i.test(x.name)).sort((a, b) => b.mb - a.mb).slice(0, 5);
+}
+async function measureOnce(ms = 1000) {
+  const a = cpuTimes(); freeMemory(); await new Promise((r) => setTimeout(r, ms));
+  return { at: Date.now(), free: Math.round(freeMemory()), total: Math.round(os.totalmem() / MB), cores: os.cpus().length, cpu: Math.round(cpuBetween(a, cpuTimes()) * 100) / 100, ...diskNow() };
+}
+const roomText = (s, room) => [room.yes ? "Yes, there is room for one more heavy command." : `Not now. What limits it: ${{ memory: "memory", processor: "the processor", disk: "the disk", heat: "heat", turn: "another heavy command" }[room.limit]}.`, room.why, ...(room.do.length ? ["What helps:", ...room.do.map((x) => `  - ${x}`)] : []), ...room.watch.map((x) => `Note: ${x}`)].filter(Boolean).join("\n");
+
+/** Measures until it is switched off. One per person: `status.json` says who it is, what it saw last and what it costs itself. */
+export async function serveMonitor({ every = Number(process.env.AGNOZIA_MONITOR_MS) || 10_000, minute = 60_000 } = {}) {
+  const other = monitorStatus(); if (other && other.pid !== process.pid) return;
+  const born = Date.now(); let trayAt = 0, before = cpuTimes(), minuteOf = [], slow = {}, slowAt = 0, told = 0, linesAt = Date.now(), kept = jsonLines(mfile("samples.jsonl")).length;
+  const keep = (file, v) => { try { put(file, v); } catch { /* a full disk does not end it */ } };
+  for (;;) {
+    const set = monitorSettings(); if (!set.on) { rmSync(mfile("status.json"), { force: true }); return; }
+    const mine = monitorStatus(); if (mine && mine.pid !== process.pid) return;
+    const own = process.cpuUsage(), cost = { mb: Math.round(process.memoryUsage().rss / MB), cpu: Math.round(((own.user + own.system) / 1000 / Math.max(1, Date.now() - born) / os.cpus().length) * 10_000) / 10_000, since: born };
+    if (WINDOWS && set.tray && Date.now() - trayAt > 60_000 && !trayNow()) { trayAt = Date.now(); startTray(); }
+    if (set.paused) keep(mfile("status.json"), { at: Date.now(), pid: process.pid, paused: true, version: VERSION, own: cost });
+    else {
+      const t = cpuTimes(), cpu = cpuBetween(before, t); before = t;
+      if (Date.now() - slowAt > 5 * 60_000) { slowAt = Date.now(); void slowNow().then((x) => { slow = x; }, () => undefined); }
+      const s = { at: Date.now(), free: Math.round(freeMemory()), total: Math.round(os.totalmem() / MB), cores: os.cpus().length, cpu: Math.round(cpu * 100) / 100, ...diskNow(), ...slow }, q = await queueNow(), room = roomOf(s, q, typical(learned()), limitsOf(queueSettings()));
+      keep(mfile("status.json"), { at: Date.now(), pid: process.pid, version: VERSION, own: cost, sample: s, running: q?.running.length ?? 0, waiting: q?.waiting.length ?? 0, room, says: room.yes ? "Room for one more heavy command" : `No room: ${room.limit === "turn" ? "one is running" : room.limit}` });
+      minuteOf.push({ ...s, run: q?.running.length ?? 0, wait: q?.waiting.length ?? 0, yes: room.yes });
+      if (Date.now() - linesAt >= minute) {
+        const m = minuteOf, avg = (f) => m.reduce((a, x) => a + f(x), 0) / m.length; minuteOf = []; linesAt = Date.now();
+        const line = JSON.stringify({ at: Date.now(), free: Math.min(...m.map((x) => x.free)), cpu: Math.round(avg((x) => x.cpu) * 100) / 100, high: Math.max(...m.map((x) => x.cpu)), disk: s.disk_free, ...(s.temp ? { temp: s.temp } : {}), run: Math.max(...m.map((x) => x.run)), wait: Math.max(...m.map((x) => x.wait)), room: Math.round(avg((x) => Number(x.yes)) * 100) / 100 });
+        try { appendFileSync(mfile("samples.jsonl"), `${line}\n`, { mode: 0o600 }); kept++; } catch { /* next time */ }
+        if (kept > KEPT + 1440) { const all = jsonLines(mfile("samples.jsonl")).slice(-KEPT); keep(mfile("samples.jsonl"), `${all.map((x) => JSON.stringify(x)).join("\n")}\n`); kept = all.length; }
+      }
+      // Only a computer that was connected for this, and only these numbers.
+      const c = connection();
+      if (c?.token && c.monitor && Date.now() - told > 60_000) { told = Date.now(); void tellRoom(c, s, room).catch(() => undefined); }
+    }
+    await new Promise((r) => setTimeout(r, every));
+  }
+}
+const tellRoom = (c, s, room) => say(c, "beat", { tools: [], repos: [], attempts: [], marks: [], state: { monitor: true, memory: s.total * MB, memory_free: s.free * MB, load: s.cpu, version: VERSION, room: room.yes ? "yes" : room.limit } }, 10_000);
+
+/** The sign beside the clock. PowerShell and the .NET that is part of Windows, nothing to install: it only reads status.json, and the menu calls this program. */
+const TRAY = () => String.raw`$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$dir = $env:AGNOZIA_MONITOR_DIR; $node = $env:AGNOZIA_MONITOR_NODE; $app = $env:AGNOZIA_MONITOR_APP
+function Get-Circle($color) { $b = New-Object Drawing.Bitmap 32, 32; $g = [Drawing.Graphics]::FromImage($b); $g.SmoothingMode = 'AntiAlias'; $br = New-Object Drawing.SolidBrush $color; $g.FillEllipse($br, 3, 3, 26, 26); $g.Dispose(); $br.Dispose(); [Drawing.Icon]::FromHandle($b.GetHicon()) }
+$icons = @{ yes = Get-Circle ([Drawing.Color]::FromArgb(34, 150, 90)); no = Get-Circle ([Drawing.Color]::FromArgb(214, 120, 20)); off = Get-Circle ([Drawing.Color]::Gray) }
+$n = New-Object Windows.Forms.NotifyIcon; $n.Icon = $icons.off; $n.Text = 'Agnozia'; $n.Visible = $true
+function Invoke-Agnozia($words) { $p = New-Object Diagnostics.ProcessStartInfo; $p.FileName = $node; $p.Arguments = '"' + $app + '" ' + $words; $p.UseShellExecute = $false; $p.CreateNoWindow = $true; $p.RedirectStandardOutput = $true; $p.StandardOutputEncoding = [Text.Encoding]::UTF8; $x = [Diagnostics.Process]::Start($p); $t = $x.StandardOutput.ReadToEnd(); $x.WaitForExit(); $t }
+$show = { [void][Windows.Forms.MessageBox]::Show((Invoke-Agnozia 'monitor'), 'Agnozia: room on this computer') }
+$menu = New-Object Windows.Forms.ContextMenuStrip
+[void]$menu.Items.Add('Is there room for more?', $null, $show)
+$pause = $menu.Items.Add('Pause measuring', $null, { [void](Invoke-Agnozia ('monitor ' + $(if ($script:paused) { 'resume' } else { 'pause' }))) })
+[void]$menu.Items.Add('Switch off', $null, { [void](Invoke-Agnozia 'monitor off') })
+$n.ContextMenuStrip = $menu; $n.add_MouseClick({ if ($_.Button -eq 'Left') { & $show } })
+$look = {
+  $settings = Get-Content -Raw (Join-Path $dir 'settings.json') | ConvertFrom-Json
+  if (-not $settings.on -or -not $settings.tray) { $n.Visible = $false; $n.Dispose(); [Windows.Forms.Application]::Exit(); return }
+  $s = Get-Content -Raw -Encoding UTF8 (Join-Path $dir 'status.json') | ConvertFrom-Json
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $script:paused = [bool]$s.paused
+  if (-not $s -or $now - $s.at -gt 45000) { $n.Icon = $icons.off; $n.Text = 'Agnozia: not measuring' }
+  elseif ($s.paused) { $n.Icon = $icons.off; $n.Text = 'Agnozia: paused' }
+  else { $n.Icon = $(if ($s.room.yes) { $icons.yes } else { $icons.no }); $t = 'Agnozia: ' + $s.says; $n.Text = $t.Substring(0, [Math]::Min(63, $t.Length)) }
+  $pause.Text = $(if ($script:paused) { 'Go on measuring' } else { 'Pause measuring' })
+  $me = [Diagnostics.Process]::GetCurrentProcess()
+  Set-Content -Encoding ASCII (Join-Path $dir 'tray.json') ('{"at":' + $now + ',"pid":' + $PID + ',"mb":' + [int]($me.PrivateMemorySize64 / 1MB) + ',"cpu_s":' + [int]$me.TotalProcessorTime.TotalSeconds + '}')
+}
+$timer = New-Object Windows.Forms.Timer; $timer.Interval = 5000; $timer.add_Tick($look); $timer.Start(); & $look
+[Windows.Forms.Application]::Run()
+`;
+/** The sign is started by the process that measures: started detached from every window, PowerShell ends at once. */
+const trayNow = () => { const t = readJson(mfile("tray.json")); return t && Date.now() - t.at < 20_000 && alive(t.pid) ? t : null; };
+function startTray() {
+  if (trayNow()) return;
+  put(mfile("tray.ps1"), `\ufeff${TRAY()}`);
+  spawn("powershell", ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", mfile("tray.ps1")], { stdio: "ignore", windowsHide: true, env: { ...process.env, AGNOZIA_MONITOR_DIR: mfile("."), AGNOZIA_MONITOR_NODE: process.execPath, AGNOZIA_MONITOR_APP: own("guard.mjs") } }).on("error", () => undefined).unref();
+}
+async function showMonitor([what, ...rest]) {
+  const save = (x) => put(mfile("settings.json"), { ...monitorSettings(), ...x }), waitFor = async (f) => { for (let n = 0; n < 150; n++) { if (f()) return true; await new Promise((r) => setTimeout(r, 200)); } return false; };
+  const begin = async () => { placeGuard(); save({ on: true, paused: false }); if (monitorStatus()) return true; spawn(process.execPath, [own("guard.mjs"), "monitor-serve"], { detached: true, stdio: "ignore", windowsHide: true, cwd: os.homedir() }).on("error", () => undefined).unref(); return waitFor(monitorStatus); };
+  const stop = async () => { const s = monitorStatus(); save({ on: false, tray: false }); if (s) await waitFor(() => !alive(s.pid)); };
+  if (what === "on" || what === "resume") { console.log((await begin()) ? "This computer is measured from now on, until it is switched off or restarts. The numbers stay on it, for a week. See: monitor, monitor history" : "It could not be started."); return; }
+  if (what === "pause") { save({ paused: true }); console.log("Paused. Nothing is measured until: monitor resume"); return; }
+  if (what === "off") { await stop(); console.log("Nothing is measured any more. What was measured stays here (delete it with: monitor forget)."); return; }
+  if (what === "forget") { rmSync(mfile("samples.jsonl"), { force: true }); console.log("What was measured is deleted."); return; }
+  if (what === "remove") {
+    await stop(); if (WINDOWS) await waitFor(() => !trayNow()); rmSync(mfile("."), { recursive: true, force: true }); const c = load(), alone = c?.monitor; if (alone) rmSync(FILE, { force: true });
+    // The copy of the program it was started with, unless mandates, the queue or plan tasks use it too.
+    if ((alone || !c) && !Object.keys(GUARDS).some((g) => entryIn(g))) rmSync(own("guard.mjs"), { force: true });
+    console.log(`The display and everything it measured are gone from this computer.${alone ? " Its connection is forgotten too; remove the computer on the Plans page as well." : ""}`); return;
+  }
+  if (what === "tray") {
+    if (!WINDOWS) { console.log("There is a sign beside the clock only on Windows. Here, a window that stays open shows the same: monitor watch"); return; }
+    await begin(); save({ tray: true }); console.log((await waitFor(trayNow)) ? "The sign is beside the clock: green means there is room, orange means not now. Click it for the reason." : "The sign could not be shown. The same in a window: monitor watch"); return;
+  }
+  if (what === "connect") {
+    if (!rest[0]) throw new Error("Give the code from the Plans page.");
+    if (load()?.token) throw new Error("This computer is connected already. Its room is on the Plans page.");
+    await pairUp(rest[0], { monitor: true }); const s = await measureOnce(); await tellRoom(load(), s, roomOf(s, null, typical(learned()), limitsOf(queueSettings())));
+    await begin(); console.log("Connected only to show its room: memory, processor and whether more fits. It gets no tasks, and no names of programs, projects or files are sent."); return;
+  }
+  if (what === "history") {
+    const hours = Math.min(Math.max(Number(rest[0]) || 24, 1), 168), all = jsonLines(mfile("samples.jsonl")).filter((x) => x.at > Date.now() - hours * 60 * 60_000), by = new Map();
+    for (const x of all) { const k = new Date(x.at); k.setMinutes(0, 0, 0); by.set(k.getTime(), [...(by.get(k.getTime()) ?? []), x]); }
+    console.log([...by].map(([k, l]) => `${new Date(k).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}  processor ${String(Math.round((l.reduce((a, x) => a + x.cpu, 0) / l.length) * 100)).padStart(3)} %  least free memory ${GB(Math.min(...l.map((x) => x.free)))}  room for more ${Math.round((l.reduce((a, x) => a + x.room, 0) / l.length) * 100)} % of the time`).join("\n") || "Nothing measured yet. Begin with: monitor on");
+    return;
+  }
+  const once = async (full) => {
+    const live = monitorStatus(), [s, slow, top, q] = await Promise.all([measureOnce(), live?.sample ? { temp: live.sample.temp, slowed: live.sample.slowed, gpu: live.sample.gpu } : full ? slowNow() : {}, full ? biggest() : [], queueNow()]), now = { ...s, ...slow }, need = typical(learned());
+    return { now, q, need, live, room: roomOf(now, q, need, limitsOf(queueSettings()), top), foreseen: foreseen(jsonLines(qfile("history.jsonl"))), tray: trayNow() };
+  };
+  if (what === "json") { console.log(JSON.stringify(await once(true))); return; }
+  if (what === "watch") {
+    for (;;) { const o = await once(false); console.clear(); console.log(`${new Date().toLocaleTimeString()}\n${roomText(o.now, o.room)}\n\nRunning: ${o.q?.running.length ?? 0} heavy commands, waiting: ${o.q?.waiting.length ?? 0}. End with Ctrl+C.`); await new Promise((r) => setTimeout(r, 4000)); }
+  }
+  if (what) throw new Error("Say one of these after monitor: on, off, pause, resume, tray, watch, history, connect CODE, forget, remove. Alone it answers once.");
+  const { now, q, room, live, foreseen: f, tray } = await once(true);
+  console.log([
+    roomText(now, room), "",
+    `Memory: ${GB(now.free)} of ${GB(now.total)} free. Processor: ${Math.round(now.cpu * 100)} % of ${now.cores} threads busy. Disk: ${now.disk_free === undefined ? "not told" : `${GB(now.disk_free)} of ${GB(now.disk_total)} free`}. Warmth: ${now.temp ? `${now.temp} °C` : now.slowed === undefined ? "not told by this computer" : now.slowed ? "slowed down" : "fine"}. Graphics card: ${now.gpu ? `${Math.round(now.gpu.busy * 100)} % busy, ${GB(now.gpu.total_mb - now.gpu.used_mb)} free` : "not told (only NVIDIA cards are)"}.`,
+    q ? `Heavy work in the queue: ${q.running.length} running, ${q.waiting.length} waiting.` : "Heavy work in the queue: none.",
+    f ? `The last ${f.runs} measured runs: ${GB(f.expected_mb)} expected, ${GB(f.needed_mb)} needed on average (${f.off} % off, ${f.too_low} times more than expected).` : "Expected and really needed memory: no measured runs to compare yet.",
+    live ? `Measuring since ${new Date(live.own.since).toLocaleString()}${live.paused ? ", paused now" : ""}. It costs ${live.own.mb} MB and ${(live.own.cpu * 100).toFixed(2)} % of the processor${tray ? `, the sign beside the clock ${tray.mb} MB` : ""}.` : "Not measured all the time. For that: monitor on",
+  ].join("\n"));
 }
 
 // ----- One task -----
@@ -1542,15 +1732,21 @@ async function start(config) {
   process.exit(await runUpdated(updated));
 }
 
+/** Trades the code from the Plans page for this computer's own key. */
+async function pairUp(code, more = {}) {
+  const config = load(), server = (process.env.AGNOZIA_SERVER || "https://www.agnozia.app").replace(/\/$/, "");
+  if (!/^https:\/\//.test(server) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(server)) throw new Error("The address of Agnozia must start with https://");
+  const r = await say({ server }, "pair", { code, name: (process.env.AGNOZIA_NAME || `${{ win32: "Windows", darwin: "Mac" }[process.platform] ?? "Linux"} computer`).slice(0, 80) });
+  store({ server, token: r.token, name: r.name, folders: config?.folders ?? {}, off: config?.off ?? [], ...(config?.updates === false ? { updates: false } : {}), ...(config?.confirm ? { confirm: config.confirm } : {}), ...(config?.commands ? { commands: config.commands } : {}), ...more });
+  return r;
+}
+
 async function main([command, ...rest]) {
   if (Number(process.versions.node.split(".")[0]) < 20) throw new Error("This needs Node.js 20 or newer: https://nodejs.org");
   const config = load(), need = () => { if (!config?.token) throw new Error("This computer is not connected yet. Get a code at https://www.agnozia.app/plans and run: node agnozia-runner.mjs connect CODE"); return config; };
   if (command === "connect") {
     if (!rest[0]) throw new Error("Give the code from the Plans page.");
-    const server = (process.env.AGNOZIA_SERVER || "https://www.agnozia.app").replace(/\/$/, "");
-    if (!/^https:\/\//.test(server) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(server)) throw new Error("The address of Agnozia must start with https://");
-    const r = await say({ server }, "pair", { code: rest[0], name: (process.env.AGNOZIA_NAME || `${{ win32: "Windows", darwin: "Mac" }[process.platform] ?? "Linux"} computer`).slice(0, 80) });
-    store({ server, token: r.token, name: r.name, folders: config?.folders ?? {}, off: config?.off ?? [], ...(config?.updates === false ? { updates: false } : {}), ...(config?.confirm ? { confirm: config.confirm } : {}), ...(config?.commands ? { commands: config.commands } : {}) });
+    const r = await pairUp(rest[0]);
     console.log(`Connected as “${clean(r.name)}”. Next:\n  node agnozia-runner.mjs folder PATH   for each project your AIs may work on\n  node agnozia-runner.mjs start`);
   } else if (command === "folder") {
     const c = need(), dir = rest.find((x) => x !== "--remove");
@@ -1563,7 +1759,10 @@ async function main([command, ...rest]) {
     }
     console.log(Object.entries(c.folders).map(([n, p]) => `${n}  ${p}`).join("\n") || "No folder yet.");
     if (dir) console.log("If the program is running, start it again so that it knows.");
-  } else if (command === "start") await start(need());
+  } else if (command === "start") {
+    if (need().monitor) throw new Error("This computer is connected only to show its room. To let it work, connect it with a new code: node agnozia-runner.mjs connect CODE");
+    await start(need());
+  }
   else if (command === "status") {
     const found = programs(config?.off);
     console.log(`${config?.token ? `Connected as “${clean(config.name)}” with ${config.server}` : "Not connected"}\nAIs found: ${Object.values(found).map((f) => f.command).join(", ") || "none"}\nProjects:\n${Object.entries(config?.folders ?? {}).map(([n, p]) => `  ${n}  ${p}`).join("\n") || "  none"}`);
@@ -1589,6 +1788,8 @@ async function main([command, ...rest]) {
     if (kept?.trouble) console.log(kept.trouble); else if (kept) console.log(kept.stopped ? "Everything is stopped." : kept.rules.map((r) => `“${clean(r.title)}”: ${[r.read_only ? "reading only" : "", r.only_through ? `only through Agnozia: ${r.only_through.join(", ")}` : "", r.commands_never ? `never: ${r.commands_never.join(" · ")}` : "", r.commands_ask ? `asks you: ${r.commands_ask.join(" · ")}` : "", r.files_never ? `files: ${r.files_never.join(", ")}` : ""].filter(Boolean).map(clean).join("; ")}`).join("\n") || "No mandate says anything about computers yet.");
   } else if (command === "run") await runQueued(rest);
   else if (command === "queue") await showQueue(rest);
+  else if (command === "monitor") await showMonitor(rest);
+  else if (command === "monitor-serve") await serveMonitor();
   else if (command === "queue-start") spawn(process.execPath, [SELF, "queue-serve"], { detached: true, stdio: "ignore", windowsHide: true, cwd: os.homedir() }).unref();
   else if (command === "queue-serve") { try { await (await serveQueue()).ended; } catch (e) { if (e.code !== "EADDRINUSE") throw e; } process.exit(0); }
   else if (command === "hook") {
@@ -1608,7 +1809,7 @@ async function main([command, ...rest]) {
     rmSync(FILE, { force: true });
     for (const g of on) try { writeGuard(g, false); } catch (e) { console.log(`The guard could not be taken out of ${GUARDS[g].name}. ${clean(e.message)}`); }
     console.log("Forgotten here. Remove the computer on the Plans page too."); }
-  else console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(2, 18).map((l) => l.replace(/^ \* ?/, "")).join("\n"));
+  else console.log(readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(2, 19).map((l) => l.replace(/^ \* ?/, "")).join("\n"));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main(process.argv.slice(2)).catch((e) => { console.error(clean(e.message)); process.exitCode = 1; });

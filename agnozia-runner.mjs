@@ -29,7 +29,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.7.0";
+export const VERSION = "1.8.0";
 const PUBLIC_KEY = "MCowBQYDK2VwAyEAS+I/RbQ6tpPGFlxRSBO6onrnPFTJHuSazhlG53RoqdM=";
 const WINDOWS = process.platform === "win32", HOME = process.env.AGNOZIA_HOME || path.join(os.homedir(), ".agnozia"), FILE = path.join(HOME, "runner.json");
 const LONGEST = 3 * 60 * 60_000, MOST_OUTPUT = 20_000_000, GIGABYTE = 1024 ** 3;
@@ -49,10 +49,12 @@ export const PROGRAMS = {
   claude_code: [
     // Through the Agent Client Protocol only where the person set an Anthropic API key; with a Claude subscription only the claude program itself (docs/p16-plan.md §13.2).
     { command: "claude-agent-acp", acp: [], only: () => Boolean(process.env.ANTHROPIC_API_KEY) },
-    { command: "claude", exec: (role, o = {}) => ["-p", "--output-format", "json", "--permission-mode", role === "work" ? "acceptEdits" : "default", "--allowedTools", "WebSearch", ...(o.alone ? ["--strict-mcp-config"] : []), ...(o.settings ? ["--settings", o.settings] : [])], read: claudeSaid },
+    { command: "claude", exec: (role, o = {}) => ["-p", "--output-format", "json", "--permission-mode", role === "work" ? "acceptEdits" : "default", "--allowedTools", "WebSearch", ...(o.alone ? ["--strict-mcp-config"] : []), ...(o.settings ? ["--settings", o.settings] : []), ...(o.resume ? ["--resume", o.resume] : [])], read: claudeSaid },
   ],
   codex: [
     { command: "codex-acp", acp: [] },
+    // Its app server takes what is new while it works. A Codex without it is run once, as below.
+    { command: "codex", app: ["app-server"] },
     { command: "codex", exec: (role, o = {}) => ["exec", "--json", "--skip-git-repo-check", ...(o.alone ? ["--ignore-user-config", "-c", "features.apps=false"] : []), "--sandbox", role === "work" && !o.readOnly ? "workspace-write" : "read-only", "-"], read: codexSaid },
   ],
   gemini_cli: [{ command: "gemini", acp: ["--acp"] }],
@@ -66,12 +68,16 @@ export const PROGRAMS = {
   qoder: [{ command: "qoder", acp: ["--acp"] }],
   junie: [{ command: "junie", acp: ["--acp", "true"] }],
   auggie: [{ command: "auggie", acp: ["--acp"] }],
+  qwen: [{ command: "qwen", acp: ["--acp"] }],
+  goose: [{ command: "goose", acp: ["acp"] }],
+  cline: [{ command: "cline", acp: ["--acp"] }],
+  devin_cli: [{ command: "devin", acp: ["acp"] }],
 };
 
 export function claudeSaid(out) {
   const r = JSON.parse(out.slice(out.indexOf("{")));
   if (r.is_error) throw new Error(String(r.result || r.subtype || "Claude Code ended with an error").slice(0, 1000));
-  return { text: String(r.result ?? ""), ...(typeof r.total_cost_usd === "number" ? { cost: r.total_cost_usd } : {}) };
+  return { text: String(r.result ?? ""), ...(typeof r.session_id === "string" && /^[\w-]{8,80}$/.test(r.session_id) ? { session: r.session_id } : {}), ...(typeof r.total_cost_usd === "number" ? { cost: r.total_cost_usd } : {}) };
 }
 export function codexSaid(out) {
   let text = "", wrong = "";
@@ -1398,59 +1404,174 @@ function execOnce(job, program, prompt, cwd, o = {}) {
   });
 }
 
-/** A short client of the Agent Client Protocol: one session, one prompt, and the questions of the AI program on the way. */
-export function acpOnce(job, program, prompt, cwd, askPerson) {
-  return new Promise((done, fail) => {
-    const child = (job.child = launch(program.file, program.acp, { cwd, stdio: ["pipe", "pipe", "pipe"] })), waiting = new Map();
-    let next = 1, rest = "", err = "", text = "", over = false;
-    const finish = (fn, v) => { if (over) return; over = true; end(child); fn(v); };
-    const send = (m) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
-    const call = (method, params) => new Promise((ok, no) => { const id = next++; waiting.set(id, { ok, no }); send({ id, method, params }); });
-    const answer = async (m) => {
-      if (m.method !== "session/request_permission") { send({ id: m.id, error: { code: -32601, message: "Not supported" } }); return; }
-      const options = m.params?.options ?? [], c = m.params?.toolCall ?? {}, one = (...kinds) => options.find((o) => kinds.includes(o.kind));
-      const held = heldInTask(job.task, c, cwd);
-      let allowed = held === "no" ? false : mayWithoutAsking(c, job.task.role, cwd);
-      if (held === "ask") allowed = null;
-      if (allowed === null) allowed = await askPerson([c.title || c.kind || "Something it may not do by itself", c.rawInput ? JSON.stringify(c.rawInput).slice(0, 1500) : ""].filter(Boolean).join("\n"), { here: held === "ask" || needsHere(c, cwd) });
-      // Only ever this once.
-      const pick = allowed ? one("allow_once") : one("reject_once", "reject_always");
-      send({ id: m.id, result: { outcome: pick ? { outcome: "selected", optionId: pick.optionId } : { outcome: "cancelled" } } });
-    };
-    child.stdin.on("error", () => undefined);
-    child.stderr.on("data", (d) => { err = (err + d).slice(-4000); });
-    child.on("error", (e) => finish(fail, e));
-    child.on("close", () => finish(fail, new Error(`${program.command} ended before it was done. ${err.trim().slice(-300)}`)));
-    child.stdout.on("data", (d) => {
-      rest += d;
-      if (rest.length > MOST_OUTPUT) { finish(fail, new Error("It wrote too much.")); return; }
-      for (let i; (i = rest.indexOf("\n")) >= 0; ) {
-        const line = rest.slice(0, i); rest = rest.slice(i + 1);
-        let m;
-        try { m = JSON.parse(line); } catch { continue; }
-        if (m.method && m.id !== undefined) { answer(m).catch(() => send({ id: m.id, result: { outcome: { outcome: "cancelled" } } })); continue; }
-        if (m.method === "session/update") {
-          const u = m.params?.update;
-          // Only what it says after its last step is its report.
-          if (u?.sessionUpdate === "tool_call") text = "";
-          if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text = (text + u.content.text).slice(-200_000);
-          continue;
-        }
-        const w = waiting.get(m.id);
-        if (w) { waiting.delete(m.id); if (m.error) w.no(new Error(String(m.error.message ?? "It refused.").slice(0, 800))); else w.ok(m.result); }
-      }
-    });
-    (async () => {
-      await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agnozia-runner", title: "Agnozia", version: VERSION } });
-      const { sessionId } = await call("session/new", { cwd, mcpServers: [] });
-      const r = await call("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
-      if (r?.stopReason && r.stopReason !== "end_turn" && !text) throw new Error(`It stopped: ${String(r.stopReason).replace(/_/g, " ")}.`);
-      finish(done, { text });
-    })().catch((e) => finish(fail, e));
+/** Messages, one on each line, over the input and output of a program that keeps running. `ask`: what it wants to know from us; `news`: what it tells. */
+function wire(job, program, args, cwd, { bare = false, ask, news }) {
+  const child = (job.child = launch(program.file, args, { cwd, stdio: ["pipe", "pipe", "pipe"] })), waiting = new Map();
+  let next = 1, rest = "", err = "", over = null;
+  const send = (m) => { if (!over) child.stdin.write(`${JSON.stringify(bare ? m : { jsonrpc: "2.0", ...m })}\n`); };
+  const stop = (e) => { if (over) return; over = e; for (const w of waiting.values()) w.no(e); waiting.clear(); };
+  const call = (method, params, ms = 0) => new Promise((ok, no) => {
+    if (over) { no(over); return; }
+    const id = next++, clock = ms ? setTimeout(() => { waiting.delete(id); no(new Error(`${program.command} did not answer.`)); }, ms) : null;
+    waiting.set(id, { ok: (r) => { clearTimeout(clock); ok(r); }, no: (e) => { clearTimeout(clock); no(e); } }); send({ id, method, params });
   });
+  child.stdin.on("error", () => undefined);
+  child.stderr.on("data", (d) => { err = (err + d).slice(-4000); });
+  child.on("error", stop);
+  child.on("close", () => stop(new Error(`${program.command} ended before it was done. ${err.trim().slice(-300)}`)));
+  // The first message can be asked for before it is complete: characters of two or more bytes are never cut.
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d) => {
+    rest += d;
+    if (rest.length > MOST_OUTPUT) { stop(new Error("It wrote too much.")); end(child); return; }
+    for (let i; (i = rest.indexOf("\n")) >= 0; ) {
+      const line = rest.slice(0, i); rest = rest.slice(i + 1);
+      let m;
+      try { m = JSON.parse(line); } catch { continue; }
+      if (m === null || typeof m !== "object") continue;
+      if (m.method && m.id !== undefined) { ask(m); continue; }
+      if (m.method) { news(m); continue; }
+      const w = waiting.get(m.id);
+      if (w) { waiting.delete(m.id); if (m.error) w.no(new Error(String(m.error.message ?? "It refused.").slice(0, 800))); else w.ok(m.result); }
+    }
+  });
+  return { send, call, ended: (fn) => child.on("close", fn), close: () => end(child) };
 }
 
-/** The environment for the tests of a plan: only these variables, so no key, token, password or sign-in of yours reaches them. */
+/** Whether a step an AI program asks for may be done: by the rules of the mandates, by where it is, or by the person's own yes. Only ever this once. */
+async function mayDo(job, call, cwd, askPerson) {
+  const held = heldInTask(job.task, call, cwd);
+  if (held === "no") return false;
+  const allowed = held === "ask" ? null : mayWithoutAsking(call, job.task.role, cwd);
+  return allowed ?? askPerson([call.title || call.kind || "Something it may not do by itself", call.rawInput ? JSON.stringify(call.rawInput).slice(0, 1500) : ""].filter(Boolean).join("\n"), { here: held === "ask" || needsHere(call, cwd) });
+}
+
+/**
+ * One lasting conversation with an AI program. `turn` says something and waits until it is done; `cut` ends what it does now, but never in the middle of a step: a command or a change to a file is
+ * finished first, so that nothing is left half done. `tell` says something while it works, where the program can take that; otherwise the turn is cut and goes on with the news in the same conversation.
+ */
+export async function acpTalk(job, program, cwd, askPerson) {
+  let text = "", wanted = false, sent = false, running = false, sessionId = null;
+  const steps = new Set(), asked = new Map();
+  const maybeCut = () => {
+    if (!wanted || sent || !running || [...steps].some((s) => ![...asked.values()].includes(s))) return;
+    sent = true;
+    // As the protocol wants it: open questions are answered as cancelled, whatever the person says later.
+    w.send({ method: "session/cancel", params: { sessionId } });
+    for (const id of asked.keys()) w.send({ id, result: { outcome: { outcome: "cancelled" } } });
+    asked.clear();
+  };
+  const w = wire(job, program, program.acp, cwd, {
+    ask: async (m) => {
+      if (m.method !== "session/request_permission") { w.send({ id: m.id, error: { code: -32601, message: "Not supported" } }); return; }
+      const options = m.params?.options ?? [], c = m.params?.toolCall ?? {}, one = (...kinds) => options.find((o) => kinds.includes(o.kind));
+      asked.set(m.id, c.toolCallId ?? m.id); if (c.toolCallId === undefined) steps.add(m.id);
+      const allowed = sent ? false : await mayDo(job, c, cwd, askPerson).catch(() => false);
+      if (!asked.delete(m.id)) return;
+      steps.delete(m.id);
+      const pick = allowed ? one("allow_once") : one("reject_once", "reject_always");
+      w.send({ id: m.id, result: { outcome: pick ? { outcome: "selected", optionId: pick.optionId } : { outcome: "cancelled" } } });
+    },
+    news: (m) => {
+      if (m.method !== "session/update") return;
+      const u = m.params?.update, state = u?.status;
+      // Only what it says after its last step is its report.
+      if (u?.sessionUpdate === "tool_call") text = "";
+      if (u?.sessionUpdate === "tool_call" || u?.sessionUpdate === "tool_call_update") { if (state === "completed" || state === "failed") steps.delete(u.toolCallId); else if (u.sessionUpdate === "tool_call" && u.toolCallId !== undefined) steps.add(u.toolCallId); }
+      if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text = (text + u.content.text).slice(-200_000);
+      maybeCut();
+    },
+  });
+  try {
+    await w.call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "agnozia-runner", title: "Agnozia", version: VERSION } });
+    ({ sessionId } = await w.call("session/new", { cwd, mcpServers: [] }));
+  } catch (e) { w.close(); throw e; }
+  return {
+    keeps: true, close: w.close, tell: () => false, cut: () => { wanted = true; maybeCut(); },
+    turn: async (prompt) => {
+      text = ""; wanted = sent = false; running = true; steps.clear();
+      try {
+        const r = await w.call("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
+        if (r?.stopReason === "cancelled" && sent) return { text, cut: true };
+        if (r?.stopReason && r.stopReason !== "end_turn" && !text) throw new Error(`It stopped: ${String(r.stopReason).replace(/_/g, " ")}.`);
+        return { text };
+      } finally { running = false; }
+    },
+  };
+}
+
+/** An older program may not know how to talk like this and just stay silent: then its plain way is used. */
+const quietStart = () => Number(process.env.AGNOZIA_QUIET_START) || 60_000;
+/** Codex through its app server, as OpenAI publishes the messages (codex app-server, 27 Dec 2026): what is new goes into the turn that runs. Its sandbox is the one of codex exec; what is outside it is asked. */
+export async function codexTalk(job, program, cwd, askPerson) {
+  let text = "", turnId = null, threadId = null, wanted = false, sent = false, over = null, round = 0;
+  const items = new Map(), waits = new Set(), say = (t) => [{ type: "text", text: t, text_elements: [] }];
+  const STEPS = new Set(["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall"]);
+  const maybeCut = () => {
+    if (!wanted || sent || !turnId || [...items.keys()].some((i) => !waits.has(i))) return;
+    sent = true;
+    w.call("turn/interrupt", { threadId, turnId }).catch(() => { sent = false; });
+  };
+  const w = wire(job, program, program.app, cwd, {
+    bare: true,
+    ask: async (m) => {
+      const p = m.params ?? {};
+      if (m.method === "mcpServer/elicitation/request") { w.send({ id: m.id, result: { action: "decline", content: null, _meta: null } }); return; }
+      if (m.method === "item/permissions/requestApproval") { w.send({ id: m.id, result: { permissions: {}, scope: "turn" } }); return; }
+      if (!["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].includes(m.method)) { w.send({ id: m.id, error: { code: -32601, message: "Not supported" } }); return; }
+      const command = m.method.includes("command"), files = (items.get(p.itemId)?.changes ?? []).map((c) => ({ path: c.path }));
+      const call = command ? { kind: "execute", title: p.command ?? "Something outside its sandbox", rawInput: { command: p.command ?? "", ...(p.reason ? { reason: p.reason } : {}) } } : { kind: "edit", title: `Change files: ${files.map((f) => f.path).join(", ") || "not named"}`, locations: p.grantRoot ? [] : files, rawInput: p.reason ? { reason: p.reason } : undefined };
+      const mine = round;
+      waits.add(p.itemId); maybeCut();
+      const allowed = sent ? false : await mayDo(job, call, cwd, askPerson).catch(() => false);
+      waits.delete(p.itemId);
+      w.send({ id: m.id, result: { decision: allowed && !sent && mine === round ? "accept" : "decline" } });
+    },
+    news: (m) => {
+      const p = m.params ?? {}, item = p.item;
+      if (threadId && p.threadId && p.threadId !== threadId) return;
+      if (m.method === "item/started" && STEPS.has(item?.type)) { items.set(item.id, item); text = ""; }
+      if (m.method === "item/completed") { items.delete(item?.id); if (item?.type === "agentMessage" && typeof item.text === "string") text = item.text.slice(-200_000); }
+      if (m.method === "turn/completed" && p.turn && over) over(p.turn);
+      maybeCut();
+    },
+  });
+  w.ended(() => over?.({ status: "gone" }));
+  try {
+    await w.call("initialize", { clientInfo: { name: "agnozia_runner", title: "Agnozia", version: VERSION }, capabilities: null }, quietStart());
+    w.send({ method: "initialized" });
+    threadId = (await w.call("thread/start", { cwd, approvalPolicy: "on-request", sandbox: job.task.role === "work" ? "workspace-write" : "read-only" }, quietStart())).thread.id;
+  } catch (e) { w.close(); throw e; }
+  return {
+    keeps: true, close: w.close, cut: () => { wanted = true; maybeCut(); },
+    // Taken only when Codex names the turn it went into; otherwise it is said in the next one.
+    tell: async (t) => { const id = turnId; if (!id || sent) return false; try { return (await w.call("turn/steer", { threadId, input: say(t), expectedTurnId: id })).turnId === id; } catch { return false; } },
+    turn: async (prompt) => {
+      round++; text = ""; wanted = sent = false; items.clear(); waits.clear();
+      let early = null;
+      const done = new Promise((r) => { over = (t) => { early = t; r(t); }; });
+      try {
+        const started = await w.call("turn/start", { threadId, input: say(prompt) });
+        if (!early) { turnId = started.turn.id; maybeCut(); }
+        const t = await done;
+        if (t.status === "gone") throw new Error(`${program.command} ended before it was done.`);
+        if (t.status === "interrupted") { if (sent) return { text, cut: true }; throw new Error("It was interrupted."); }
+        if (t.status === "failed") throw new Error(String(t.error?.message ?? "Codex ended with an error").slice(0, 1000));
+        return { text };
+      } finally { turnId = null; over = null; }
+    },
+  };
+}
+
+/** A program that runs once for each turn. Where it names its conversation, the next turn goes on in it. */
+function execTalk(job, program, cwd, o) {
+  let session = null;
+  return {
+    get keeps() { return session !== null; }, close: () => end(job.child), tell: () => false, cut: () => undefined,
+    turn: async (prompt) => { const r = await execOnce(job, program, prompt, cwd, { ...o, resume: session }); session = r.session ?? null; return r; },
+  };
+}
+
 const PLAIN = new Set(["PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "SHELL", "USER", "USERNAME", "LOGNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "JAVA_HOME", "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "NVM_DIR", "VIRTUAL_ENV"]);
 export const testEnvironment = (env = process.env) => ({ ...Object.fromEntries(Object.entries(env).filter(([k]) => PLAIN.has(k.toUpperCase()))), GIT_TERMINAL_PROMPT: "0", CI: "1" });
 /** The tests the approved plan names, in the separate copy. Plans of other people never reach this program. */
@@ -1484,7 +1605,7 @@ async function cleanUp(job, at, folder) {
 export async function work(job, program, folder, askPerson) {
   const { task } = job, about = { attempt: task.attempt, role: task.role }, problem = taskProblem(task);
   if (problem) return { ...about, trouble: problem };
-  let at = path.join(HOME, "work", task.attempt), copy = null, wrong = null, rules = null, start = null, done = null;
+  let at = path.join(HOME, "work", task.attempt), talk = null, copy = null, wrong = null, rules = null, start = null, done = null;
   try {
     if (task.repo) { if (!folder) throw new Error(`There is no folder for ${task.repo} on this computer.`); copy = await copyFor(task, folder); at = copy.at; } else mkdirSync(at, { recursive: true });
     // Stopped while the copy was being made: then nothing is started any more.
@@ -1493,8 +1614,8 @@ export async function work(job, program, folder, askPerson) {
     // Limits on what it does while it works need a program that can be started under them: Claude Code with the guard; Codex alone and without writing, but not with rules for commands.
     const limits = task.policy?.rules ?? [], only = limits.some((r) => r.only_through?.length), readOnly = limits.some((r) => r.read_only), commandRules = limits.some((r) => r.commands_never?.length || r.commands_ask?.length);
     if (only || readOnly || commandRules) {
-      if (program.acp) program = (PROGRAMS[task.kind] ?? []).map((w) => ({ ...w, file: w.exec && find(w.command) })).find((w) => w.file) ?? program;
-      if (program.acp || (commandRules && program.command !== "claude")) return { ...about, given_back: true, unable: true, trouble: `A mandate limits what AIs may do on this computer, and ${program.command} cannot be held to it while it works.` };
+      if (program.acp || program.app) program = (PROGRAMS[task.kind] ?? []).map((w) => ({ ...w, file: w.exec && find(w.command) })).find((w) => w.file) ?? program;
+      if (program.acp || program.app || (commandRules && program.command !== "claude")) return { ...about, given_back: true, unable: true, trouble: `A mandate limits what AIs may do on this computer, and ${program.command} cannot be held to it while it works.` };
     }
     const o = { alone: only, readOnly };
     const held = Boolean(task.policy?.rules?.length), off = queueSettings().off, turns = !off.includes("all") && !off.includes("claude");
@@ -1507,17 +1628,32 @@ export async function work(job, program, folder, askPerson) {
       writeFileSync(o.settings, JSON.stringify({ ...hook, ...(turns ? { permissions: sameRules(at) } : {}) }), { mode: 0o600 });
     }
     const prompt = [task.prompt, ...(copy?.notes ?? [])].join("\n\n");
-    const go = (text) => (program.acp ? acpOnce(job, program, text, at, askPerson) : execOnce(job, program, text, at, o));
-    let r = await go(prompt), commands = [], cost = r.cost; done = r.text;
+    if (program.app) try { talk = await codexTalk(job, program, at, askPerson); } catch (e) {
+      // An older Codex has no app server: then as before. Nothing was asked of it yet.
+      if (job.over || cannotWork(e.message)) throw e;
+      program = PROGRAMS[task.kind].filter((w) => w.exec).map((w) => ({ ...w, file: program.file }))[0];
+    }
+    talk ??= program.acp ? await acpTalk(job, program, at, askPerson) : execTalk(job, program, at, o);
+    job.talk = talk; if (job.paused) pauseNow(job);
+    let commands = [], cost; const go = async (text) => { const x = await talk.turn(text); if (x.cost !== undefined) cost = (cost ?? 0) + x.cost; return x; };
+    let r = await go(prompt); if (!r.cut) done = r.text;
     // Changed while it worked, and its AI ended without knowing: it goes on in the same copy with what changed. At most five times, so that it comes to an end.
     const goOn = async () => {
       await job.look?.();
-      for (let n = 0; n < 5 && !job.over && job.change && job.change.up_to > knownOf(job); n++) {
-        const c = job.change;
-        job.knows = c.up_to;
-        r = await go([prompt, `## You worked on this already\nThe folder is as you left it. Your report then, before the change:\n<<<\n${String(r.text).slice(-20_000)}\n>>>`, c.text].join("\n\n"));
-        if (r.cost !== undefined) cost = (cost ?? 0) + r.cost;
-        done = r.text;
+      const news = () => job.change && job.change.up_to > knownOf(job);
+      for (let n = 0; !job.over && (job.paused || r.cut || (n < 5 && news())); ) {
+        // Paused by the person: it stands still, and says so, until they let it go on.
+        if (job.paused) { job.still = true; tell(`Task ${task.number} stands still until you let it go on.`); await new Promise((go) => { job.wake = go; }); job.still = false; job.wake = null; if (job.over) break; await job.look?.(); continue; }
+        const c = news() ? job.change : null, on = c ? c.text : "You may go on now.";
+        if (c) { n++; job.knows = c.up_to; }
+        const again = () => go([prompt, `## You worked on this already\nThe folder is as you left it. Your report then, before the change:\n<<<\n${String(r.text).slice(-20_000)}\n>>>`, on].join("\n\n"));
+        // In the same conversation it still knows everything it did. Where that cannot be opened any more, it begins again with its own report.
+        const kept = talk.keeps;
+        try { r = await (kept ? go(`${on}\n\nGo on with the task from where you are; do nothing twice that is done already. When everything is true again, end with your whole report, as you were told before: its first line is one of the words.`) : again()); } catch (e) {
+          if (!kept || program.acp || program.app || job.over || !/no conversation|session/i.test(e.message)) throw e;
+          r = await again();
+        }
+        if (!r.cut) done = r.text;
         await job.look?.();
       }
     };
@@ -1550,7 +1686,8 @@ export async function work(job, program, folder, askPerson) {
     if (!job.over && cannotWork(why)) return { ...about, ...so, given_back: true, unable: true, trouble: `${program.command} cannot work on this computer just now: ${why}`.slice(0, 2000) };
     return { ...about, ...so, trouble: `${job.over ? "The computer was stopped." : why}${wrong ? ` ${wrong}` : where}`.slice(0, 2000), ...(job.over ? { given_back: true } : {}) };
   } finally {
-    for (const f of [own(`task-${task.attempt}.json`), own(`task-${task.attempt}-settings.json`), changesFile(task.attempt), givenFile(changesFile(task.attempt))]) rmSync(f, { force: true });
+    job.talk = null; talk?.close();
+    for (const f of [own(`task-${task.attempt}.json`), own(`task-${task.attempt}-settings.json`), changesFile(task.attempt), pauseFile(changesFile(task.attempt)), givenFile(changesFile(task.attempt))]) rmSync(f, { force: true });
     // The branch stays; only the copy goes, and not if something in it could not be saved.
     if (!wrong) await cleanUp(job, at, copy && folder);
   }
@@ -1559,18 +1696,31 @@ export async function work(job, program, folder, askPerson) {
 // ----- Changes to a task that runs -----
 
 /** Where the changes for a task lie for its AI: {up_to, text}, words of the person's own Agnozia. Beside it, the highest number its AI was given. */
-const changesFile = (attempt) => own(`task-${attempt}-changes.json`), givenFile = (file) => file.replace(/\.json$/, "-given.json");
+const changesFile = (attempt) => own(`task-${attempt}-changes.json`), givenFile = (file) => file.replace(/\.json$/, "-given.json"), pauseFile = (file) => file.replace(/\.json$/, "-pause.json");
 const knownOf = (job) => Math.max(job.knows ?? 0, Number(readJson(givenFile(changesFile(job.task.attempt)))?.up_to) || 0);
 /** Kept for the AI that works on it; a newer list replaces the one before. */
-function noteChange(job, c) {
+export function noteChange(job, c) {
   if (!Number.isInteger(c?.up_to) || typeof c.text !== "string" || c.up_to <= knownOf(job) || job.change?.up_to === c.up_to) return;
   job.change = c;
   put(changesFile(job.task.attempt), c);
   tell(`Task ${job.task.number} was changed by the person. Its AI is told.`);
+  if (job.paused || !job.talk) return;
+  // Straight into its work where it takes that; otherwise its turn ends after the step it is on, and it goes on with the news in the same conversation.
+  Promise.resolve(job.talk.tell(c.text)).then((taken) => { if (taken) job.knows = Math.max(job.knows ?? 0, c.up_to); else if (job.change === c) job.talk?.cut(); }, () => undefined);
+}
+function pauseNow(job) { put(pauseFile(changesFile(job.task.attempt)), { paused: true }); job.talk?.cut(); }
+/** Paused, or let go on: by the person, in Agnozia. */
+export function setPause(job, on) {
+  if (Boolean(job.paused) === on) return;
+  job.paused = on;
+  tell(`Task ${job.task.number} ${on ? "is paused by the person. It stops after the step it is on." : "may go on."}`);
+  if (on) pauseNow(job); else { rmSync(pauseFile(changesFile(job.task.attempt)), { force: true }); job.wake?.(); }
 }
 /** Claude Code asks after each of its steps, and before it ends: what changed goes straight into its work, once. */
 export function answerChanges(text, file) {
   let e; try { e = JSON.parse(text.replace(/^\uFEFF/, "")); } catch { return null; }
+  // Paused: it ends here, after this step, and the same conversation is opened again when the person lets it go on.
+  if (e.hook_event_name === "PostToolUse" && !e.agent_id && existsSync(pauseFile(file))) return { continue: false, stopReason: "Paused by the person." };
   const c = readJson(file), given = Number(readJson(givenFile(file))?.up_to) || 0;
   if (!Number.isInteger(c?.up_to) || c.up_to <= given) return null;
   // A helper of the AI has only a part of the work: the AI itself is told at its own next step.
@@ -1686,15 +1836,17 @@ async function start(config) {
     job.look = async () => { try { const { changes } = await say(config, "changes", { marks: [{ attempt: task.attempt, up_to: knownOf(job) }] }, 10_000); noteChange(job, changes?.[task.attempt]); } catch { /* the report itself says what it knew */ } };
     jobs.set(task.attempt, job);
     tell(`${task.role === "check" ? "Checking" : "Started"} task ${task.number} “${task.title}” with ${found[task.kind].command}.`);
-    const timer = setTimeout(() => end(job.child), LONGEST);
+    // Time in which it stands still for the person does not count.
+    let worked = 0;
+    const timer = setInterval(() => { if (!job.still && (worked += 60_000) >= LONGEST) end(job.child); }, 60_000);
     work(job, found[task.kind], task.repo ? config.folders[Object.keys(config.folders).find((r) => r.toLowerCase() === task.repo.toLowerCase())] : null, askPerson(job))
       .then((r) => {
         if (r?.unable) { const n = (rests.get(task.kind)?.n ?? 0) + 1, minutes = Math.min(10 * 2 ** (n - 1), 240); rests.set(task.kind, { n, until: Date.now() + minutes * 60_000 }); tell(`${r.trouble} It is tried again in ${minutes} minutes. If it is signed out, open ${found[task.kind].command} once and sign in.`); } else if (r && !job.over) rests.delete(task.kind);
         return r;
       }).then((r) => (r && !job.taken ? surely(config, "done", r) : null)).then(() => tell(`Task ${task.number} “${task.title}”: reported.`), (e) => tell(`Task ${task.number}: ${e.message}`))
-      .finally(() => { clearTimeout(timer); jobs.delete(task.attempt); });
+      .finally(() => { clearInterval(timer); jobs.delete(task.attempt); });
   };
-  const stopAll = () => { for (const j of jobs.values()) { j.over = true; end(j.child); } };
+  const stopAll = () => { for (const j of jobs.values()) { j.over = true; end(j.child); j.wake?.(); } };
   // Started by the version before it, after an update: if that one goes, this one goes too.
   process.on("disconnect", () => { closing = true; stopAll(); });
   process.on("SIGINT", () => { if (closing) process.exit(1); closing = true; tell("Stopping. What was done is saved, and the tasks are given back …"); stopAll(); });
@@ -1704,11 +1856,13 @@ async function start(config) {
     try {
       const free = os.freemem(), tight = process.platform !== "darwin" && free < GIGABYTE && jobs.size > 0;
       if (Date.now() - last > Math.min(30_000, every * 2)) {
-        const b = await say(config, "beat", { tools: kinds, repos, attempts: [...jobs.keys()], marks: [...jobs.values()].map((j) => ({ attempt: j.task.attempt, up_to: knownOf(j) })), state: { memory: os.totalmem(), memory_free: free, load: Math.round((os.loadavg()[0] / os.cpus().length) * 100) / 100, version: VERSION, updates: config.updates !== false, ...(tight ? { why_waiting: "Little free memory" } : ready().length < kinds.length ? { why_waiting: `Signed out or used up: ${kinds.filter((k) => !ready().includes(k)).map((k) => found[k].command).join(", ")}` } : {}) } });
+        const b = await say(config, "beat", { tools: kinds, repos, attempts: [...jobs.keys()], marks: [...jobs.values()].map((j) => ({ attempt: j.task.attempt, up_to: knownOf(j) })), state: { memory: os.totalmem(), memory_free: free, load: Math.round((os.loadavg()[0] / os.cpus().length) * 100) / 100, version: VERSION, updates: config.updates !== false, still: [...jobs.values()].filter((j) => j.still).map((j) => j.task.attempt), ...(tight ? { why_waiting: "Little free memory" } : ready().length < kinds.length ? { why_waiting: `Signed out or used up: ${kinds.filter((k) => !ready().includes(k)).map((k) => found[k].command).join(", ")}` } : {}) } });
         last = Date.now(); room = Math.min(Number(b.at_once) || 1, AT_ONCE); stopped = b.stopped;
         if (process.send && process.connected) process.send({ works: true });
         if (quiet) { tell("Agnozia answers again."); quiet = false; }
-        for (const id of b.over) { const j = jobs.get(id); if (j) { j.over = j.taken = true; end(j.child); } }
+        for (const id of b.over) { const j = jobs.get(id); if (j) { j.over = j.taken = true; end(j.child); j.wake?.(); } }
+        // First what stops, then what is new.
+        if (Array.isArray(b.paused)) for (const j of jobs.values()) setPause(j, b.paused.includes(j.task.attempt));
         for (const [id, c] of Object.entries(b.changes ?? {})) { const j = jobs.get(id); if (j) noteChange(j, c); }
         for (const a of b.answers) { answers.get(a.ask_id)?.(a.allowed); answers.delete(a.ask_id); }
       }
@@ -1718,7 +1872,7 @@ async function start(config) {
         update = null;
         try { install(u); updated = u.version; break; } catch { tell(`Version ${u.version} could not be written to ${SELF}. Download it from the Plans page.`); }
       }
-      if (!closing && !stopped && !tight && !update && jobs.size < room && ready().length) { const { task } = await say(config, "take", { tools: ready() }); if (task) { begin(task); continue; } }
+      if (!closing && !stopped && !tight && !update && [...jobs.values()].filter((j) => !j.still).length < room && jobs.size < 20 && ready().length) { const { task } = await say(config, "take", { tools: ready() }); if (task) { begin(task); continue; } }
     } catch (e) {
       if (e instanceof Refused && e.status === 401) { stopAll(); throw new Error("This computer is not connected any more. Connect it again with a new code from the Plans page."); }
       if (!quiet) { tell(`No answer from Agnozia: ${e.message} Trying again.`); quiet = true; }

@@ -1,5 +1,13 @@
 # Changes
 
+## 1.8.0 (27 December 2026)
+
+- What you say while an AI works reaches it at once where its maker allows it (Codex), otherwise after the step it is on, in the same conversation. Before, some programs only heard it when they had finished.
+- **Pause** from Agnozia: the AI finishes the step it is on, stands still and goes on where it was when you let it. Time spent paused does not count towards the longest time of a task, and a paused task takes nobody's place.
+- Codex is started through its app server, so its questions reach you too. An older Codex without it works as before.
+- New programs: Qwen Code, goose, Cline and Devin in the terminal.
+- Not tried with a real account yet: Codex through its app server, and the four new programs.
+
 ## 1.7.0 (27 December 2026)
 
 The room on this computer:

@@ -15,7 +15,7 @@ Version 1.2.0 holds the first fixes, version 1.3.0 the rest.
 | AI programs started unmodified, never in a mode without safety questions | Done; permission answers are only "allow once" |
 | Windows `.cmd` starters quoted safely | Done |
 | Output of AI programs limited in size | Done (20 MB) |
-| Tests without network or secrets, CI on Windows, macOS, Linux | Done |
+| Tests without network or secrets, CI on Windows and Linux; version 1.8.0 also passed them on macOS (Apple chip), run outside this repository | Done |
 | License (Apache 2.0), NOTICE, SECURITY.md, CHANGELOG | Done |
 | Owner's yes to publish, in the organization he chose | Done: published at https://github.com/Agnozia-app/agnozia-runner on 22 December 2026, with GitHub's private vulnerability reporting switched on |
 
